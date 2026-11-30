@@ -523,33 +523,38 @@ static void start_problem_message(void)
 	}
 }
 
+/* Default answer when the prompt cannot be read or is declined. */
+#define NTFS_ASK_REPAIR_DEFAULT	FALSE
+
 BOOL ntfs_ask_repair(const ntfs_volume *vol)
 {
-	BOOL repair = FALSE;
 	char answer[8];
 
 	if (NVolFsNoRepair(vol) || !NVolFsck(vol)) {
 		ntfs_log_error("No\n");
 		return FALSE;
-	} else if (NVolFsYesRepair(vol) || NVolFsAutoRepair(vol)) {
+	}
+	if (NVolFsYesRepair(vol) || NVolFsAutoRepair(vol)) {
 		ntfs_log_error("Yes\n");
 		return TRUE;
-	} else if (NVolFsAskRepair(vol)) {
+	}
+	if (NVolFsAskRepair(vol)) {
 		do {
 			ntfs_log_error(" (y/N) ");
 			fflush(stderr);
 
-			if (fgets(answer, sizeof(answer), stdin)) {
-				if (strcasecmp(answer, "Y\n") == 0)
-					return TRUE;
-				else if (strcasecmp(answer, "\n") == 0 ||
-						strcasecmp(answer, "N\n") == 0)
-					return FALSE;
-			}
+			if (!fgets(answer, sizeof(answer), stdin))
+				return NTFS_ASK_REPAIR_DEFAULT;
+			if (strcasecmp(answer, "Y\n") == 0)
+				return TRUE;
+			if (strcasecmp(answer, "\n") == 0 ||
+					strcasecmp(answer, "N\n") == 0)
+				return FALSE;
+			/* Unrecognized answer: ask again. */
 		} while (1);
 	}
 
-	return repair;
+	return NTFS_ASK_REPAIR_DEFAULT;
 }
 
 void ntfs_print_problem(ntfs_volume *vol, problem_code_t code, problem_context_t *pctx)

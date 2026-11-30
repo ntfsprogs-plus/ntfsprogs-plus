@@ -215,6 +215,7 @@ class JournalTests(unittest.TestCase):
         command = variables.get("CC", ["cc"]) + variables.get("CFLAGS", [])
         command += ["-DHAVE_CONFIG_H", "-I" + str(BUILD_DIR),
                     "-I" + str(BUILD_DIR / "include"), "-I" + str(BUILD_DIR / "src"),
+                    "-I" + str(Path(__file__).resolve().parents[1] / "include"),
                     "-I" + str(Path(__file__).resolve().parents[1] / "libntfs"),
                     str(source),
                     str(BUILD_DIR / "libntfs" / ".libs" / "libntfs.a")]

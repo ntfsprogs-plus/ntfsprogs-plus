@@ -47,6 +47,15 @@ jobs:
       run: |
         cd tests
         ./test_all_images.sh
+    - name: check ask-repair EOF handling
+      run: |
+        cc -O2 -Wall -Wextra -Werror -o tests/test_ask_repair_eof tests/test_ask_repair_eof.c
+        tests/test_ask_repair_eof --build-dir . --temp-dir "$RUNNER_TEMP"
+    - name: check failed and short device reads and writes
+      run: |
+        cc -O2 -Wall -Wextra -Werror -o tests/test_device_io tests/test_device_io.c
+        cc -O2 -Wall -Wextra -Werror -shared -fPIC -DIO_FAULT_SHIM -o tests/device_io_shim.so tests/test_device_io.c -ldl
+        tests/test_device_io --build-dir . --temp-dir "$RUNNER_TEMP" --shim tests/device_io_shim.so
     - name: check failure exit status
       run: |
         cc -O2 -Wall -Wextra -Werror -o tests/test_failure_status tests/test_failure_status.c

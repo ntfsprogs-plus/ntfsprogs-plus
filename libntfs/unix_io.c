@@ -259,6 +259,56 @@ static s64 ntfs_device_unix_io_seek(struct ntfs_device *dev, s64 offset,
 	return lseek(DEV_FD(dev), offset, whence);
 }
 
+/*
+ * Returns TRUE if @pos is at or past the end of the device or image file.
+ * The file position is left unchanged.
+ */
+static BOOL ntfs_device_unix_io_at_end(struct ntfs_device *dev, s64 pos)
+{
+	off_t cur = lseek(DEV_FD(dev), 0, SEEK_CUR);
+	off_t end;
+
+	if (cur < 0)
+		return FALSE;
+	end = lseek(DEV_FD(dev), 0, SEEK_END);
+	if (lseek(DEV_FD(dev), cur, SEEK_SET) < 0)
+		return FALSE;
+	return end >= 0 && pos >= end;
+}
+
+/*
+ * Every read and write on the device ends here, so that all of them treat a
+ * failed transfer the same way.
+ *
+ * A transfer that fails, or that moves fewer bytes than asked, means the
+ * device is failing. Nothing can safely go on from data that was not read or
+ * not stored, so this stops with status 8 and names the offset and the size.
+ * A short transfer with no error, including one that moves no bytes at all,
+ * is treated the same way.
+ *
+ * The one exception is a read that stops at the end of the device or image
+ * file. That is an ordinary short read, and the callers handle it.
+ */
+static s64 ntfs_device_unix_io_done(struct ntfs_device *dev, const char *op,
+		BOOL is_read, s64 count, s64 cnt, s64 offset)
+{
+	if (cnt < 0) {
+		ntfs_log_perror("Failed to %s device %s at offset %lld "
+				"for %lld bytes", op, dev->d_name,
+				(long long)offset, (long long)count);
+		exit(8);
+	}
+	if (cnt < count &&
+	    !(is_read && ntfs_device_unix_io_at_end(dev, offset + cnt))) {
+		ntfs_log_error("Short %s on device %s: got %lld of %lld bytes "
+				"at offset %lld\n", op, dev->d_name,
+				(long long)cnt, (long long)count,
+				(long long)offset);
+		exit(8);
+	}
+	return cnt;
+}
+
 /**
  * ntfs_device_unix_io_read - Read from the device, from the current location
  * @dev:
@@ -272,14 +322,10 @@ static s64 ntfs_device_unix_io_seek(struct ntfs_device *dev, s64 offset,
 static s64 ntfs_device_unix_io_read(struct ntfs_device *dev, void *buf,
 		s64 count)
 {
-	s64 cnt;
+	s64 offset = lseek(DEV_FD(dev), 0, SEEK_CUR);
 
-	if ((cnt = read(DEV_FD(dev), buf, count)) < 0) {
-		ntfs_log_perror("Failed to read device %s", dev->d_name);
-		exit(8);
-	}
-
-	return cnt;
+	return ntfs_device_unix_io_done(dev, "read", TRUE, count,
+			read(DEV_FD(dev), buf, count), offset);
 }
 
 /**
@@ -295,7 +341,7 @@ static s64 ntfs_device_unix_io_read(struct ntfs_device *dev, void *buf,
 static s64 ntfs_device_unix_io_write(struct ntfs_device *dev, const void *buf,
 		s64 count)
 {
-	s64 cnt;
+	s64 offset;
 
 	if (NDevReadOnly(dev)) {
 		errno = EROFS;
@@ -303,12 +349,9 @@ static s64 ntfs_device_unix_io_write(struct ntfs_device *dev, const void *buf,
 	}
 	NDevSetDirty(dev);
 
-	if ((cnt = write(DEV_FD(dev), buf, count)) < 0) {
-		ntfs_log_perror("Failed to write device %s", dev->d_name);
-		exit(8);
-	}
-
-	return cnt;
+	offset = lseek(DEV_FD(dev), 0, SEEK_CUR);
+	return ntfs_device_unix_io_done(dev, "write", FALSE, count,
+			write(DEV_FD(dev), buf, count), offset);
 }
 
 /**
@@ -325,14 +368,8 @@ static s64 ntfs_device_unix_io_write(struct ntfs_device *dev, const void *buf,
 static s64 ntfs_device_unix_io_pread(struct ntfs_device *dev, void *buf,
 		s64 count, s64 offset)
 {
-	s64 cnt;
-
-	if ((cnt = pread(DEV_FD(dev), buf, count, offset)) < 0) {
-		ntfs_log_perror("Failed to pread device %s", dev->d_name);
-		exit(8);
-	}
-
-	return cnt;
+	return ntfs_device_unix_io_done(dev, "pread", TRUE, count,
+			pread(DEV_FD(dev), buf, count, offset), offset);
 }
 
 /**
@@ -349,20 +386,14 @@ static s64 ntfs_device_unix_io_pread(struct ntfs_device *dev, void *buf,
 static s64 ntfs_device_unix_io_pwrite(struct ntfs_device *dev, const void *buf,
 		s64 count, s64 offset)
 {
-	s64 cnt;
-
 	if (NDevReadOnly(dev)) {
 		errno = EROFS;
 		return -1;
 	}
 	NDevSetDirty(dev);
 
-	if ((cnt = pwrite(DEV_FD(dev), buf, count, offset)) < 0) {
-		ntfs_log_perror("Failed to pwrite device %s", dev->d_name);
-		exit(8);
-	}
-
-	return cnt;
+	return ntfs_device_unix_io_done(dev, "pwrite", FALSE, count,
+			pwrite(DEV_FD(dev), buf, count, offset), offset);
 }
 
 /**

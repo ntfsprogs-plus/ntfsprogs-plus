@@ -1480,6 +1480,28 @@ class JournalTests(unittest.TestCase):
         restart = self.image.read_stream(journal.runs, 0, PAGE)
         self.assertEqual(fixtures.u64(restart, 48) >> journal.file_bits, 2)
 
+    def test_recovery_checkpoint_shares_page_with_small_records(self):
+        journal = self.index_record_data_fixture()
+        self.replay(1, fail_clean=1)
+        restart = unprotect(self.image.read_stream(journal.runs, 0, PAGE))
+        lsn = fixtures.u64(restart, 48)
+        offset = ((lsn & ((1 << journal.file_bits) - 1)) << 3) % PAGE
+        self.assertNotEqual(offset, journal.data_offset)
+        self.replay()
+        self.assert_index_record_data()
+
+    def test_recovery_packs_records_before_log_fills(self):
+        journal = self.index_record_data_fixture()
+        cp = journal.first + 3
+        # Only five pages remain after the last durable record. Separate
+        # pages for each small recovery record cannot fit in that space.
+        for copy in (0, 1):
+            journal.restart(copy, journal.lsn(cp), journal.lsn(cp),
+                            journal.lsn(cp + 6, sequence=0))
+        self.replay(1, fail_clean=1)
+        self.replay()
+        self.assert_index_record_data()
+
     def test_undo_retry_retains_attribute_names(self):
         journal = self.index_record_data_fixture()
         first, cp = journal.first, journal.first + 3

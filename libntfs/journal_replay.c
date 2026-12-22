@@ -2684,54 +2684,63 @@ out:
 struct replay_writer {
 	struct ntfs_journal_replay *replay;
 	struct replay_log_page **tail;
+	struct replay_log_page *pending;
 	struct replay_dirty *dirty;
 	struct replay_dirty **dirty_tail;
 	u64 pos, sequence, available;
 	u64 first_zero_undo, last_zero_undo;
-	u32 dirty_count, max_lcns;
+	u32 pending_offset, dirty_count, max_lcns;
 };
 
-static u64 replay_writer_lsn(struct replay_writer *w)
+static u64 replay_writer_lsn(struct replay_writer *w, u32 length)
 {
 	struct ntfs_journal_replay *r = w->replay;
+	u64 bytes = r->header_size + (((u64)length + 7) & ~7ULL);
+
+	if (w->pending && bytes <= r->page_size - w->pending_offset)
+		return (r64(w->pending->data + 8) & ~r->mask) |
+			((w->pending->offset + w->pending_offset) >> 3);
 
 	return (w->sequence << r->file_bits) | ((w->pos + r->data_offset) >> 3);
 }
 
-static int replay_writer_page(struct replay_writer *w, const u8 *data)
+static struct replay_log_page *replay_writer_page(struct replay_writer *w)
 {
 	struct ntfs_journal_replay *r = w->replay;
 	struct replay_log_page *page;
 
 	if (!w->available) {
 		errno = ENOSPC;
-		return -1;
+		return NULL;
 	}
-	page = ntfs_malloc(sizeof(*page) + r->page_size);
+	page = ntfs_calloc(sizeof(*page) + r->page_size);
 	if (!page)
-		return -1;
+		return NULL;
 	page->next = NULL;
 	page->offset = w->pos;
-	memcpy(page->data, data, r->page_size);
 	*w->tail = page;
 	w->tail = &page->next;
 	w->available--;
 	w->pos = replay_next_page(r, w->pos);
 	if (w->pos == r->first_page && !++w->sequence)
-		return replay_invalid();
+		goto invalid;
 	if (w->sequence > (UINT64_MAX >> r->file_bits))
-		return replay_invalid();
-	return 0;
+		goto invalid;
+	return page;
+invalid:
+	replay_invalid();
+	return NULL;
 }
 
-/* One record per page (or page group) keeps restart discovery unambiguous. */
+/* Pack complete records; a record crossing a page starts on a new page. */
 static int replay_writer_record(struct replay_writer *w, const u8 *data,
 		u32 length, u32 type, u32 transaction, u64 undo_next, u64 *lsn)
 {
 	struct ntfs_journal_replay *r = w->replay;
 	u32 capacity = r->page_size - r->data_offset;
 	u32 bytes, pages, i, copied = 0;
-	u8 *record, *page;
+	struct replay_log_page *page;
+	u8 *record;
 	int ret = -1;
 
 	if (length > UINT32_MAX - r->header_size - 7)
@@ -2740,10 +2749,9 @@ static int replay_writer_record(struct replay_writer *w, const u8 *data,
 	pages = ((u64)bytes + capacity - 1) / capacity;
 	if (pages > 65535)
 		return replay_invalid();
-	*lsn = replay_writer_lsn(w);
+	*lsn = replay_writer_lsn(w, length);
 	record = ntfs_calloc(bytes);
-	page = ntfs_calloc(r->page_size);
-	if (!record || !page)
+	if (!record)
 		goto out;
 	w64(record, *lsn);
 	w64(record + 16, undo_next);
@@ -2754,30 +2762,56 @@ static int replay_writer_record(struct replay_writer *w, const u8 *data,
 	w32(record + 36, transaction);
 	w16(record + 40, pages > 1);
 	memcpy(record + r->header_size, data, length);
+	if (pages == 1) {
+		u32 offset;
+
+		if (w->pending && bytes <= r->page_size - w->pending_offset) {
+			page = w->pending;
+			offset = w->pending_offset;
+		} else {
+			page = replay_writer_page(w);
+			if (!page)
+				goto out;
+			memcpy(page->data, "RCRD", 4);
+			w16(page->data + 4, 40);
+			w16(page->data + 6, r->page_size / REPLAY_SECTOR + 1);
+			offset = r->data_offset;
+		}
+		memcpy(page->data + offset, record, bytes);
+		w64(page->data + 8, *lsn);
+		w32(page->data + 16, 1);
+		w16(page->data + 20, 1);
+		w16(page->data + 22, 1);
+		w16(page->data + 24, (offset + bytes) & 65535U);
+		w64(page->data + 32, *lsn);
+		w->pending = page;
+		w->pending_offset = (offset + bytes + 7) & ~7U;
+		ret = 0;
+		goto out;
+	}
+	w->pending = NULL;
 	for (i = 0; i < pages; i++) {
 		u32 chunk = min(bytes - copied, capacity);
 
-		memset(page, 0, r->page_size);
-		memcpy(page, "RCRD", 4);
-		w16(page + 4, 40);
-		w16(page + 6, r->page_size / REPLAY_SECTOR + 1);
-		w64(page + 8, *lsn);
-		w32(page + 16, i == pages - 1);
-		w16(page + 20, pages);
-		w16(page + 22, i);
-		/* A full 64 KiB page has no next record; its offset wraps to zero. */
-		w16(page + 24, (r->data_offset + chunk) & 65535U);
-		w64(page + 32, i == pages - 1 ? *lsn : 0);
-		memcpy(page + r->data_offset, record + copied, chunk);
-		if (ntfs_mst_pre_write_fixup((NTFS_RECORD *)page, r->page_size) ||
-				replay_writer_page(w, page))
+		page = replay_writer_page(w);
+		if (!page)
 			goto out;
+		memcpy(page->data, "RCRD", 4);
+		w16(page->data + 4, 40);
+		w16(page->data + 6, r->page_size / REPLAY_SECTOR + 1);
+		w64(page->data + 8, *lsn);
+		w32(page->data + 16, i == pages - 1);
+		w16(page->data + 20, pages);
+		w16(page->data + 22, i);
+		/* A full 64 KiB page has no next record; its offset wraps to zero. */
+		w16(page->data + 24, (r->data_offset + chunk) & 65535U);
+		w64(page->data + 32, i == pages - 1 ? *lsn : 0);
+		memcpy(page->data + r->data_offset, record + copied, chunk);
 		copied += chunk;
 	}
 	ret = 0;
 out:
 	free(record);
-	free(page);
 	return ret;
 }
 
@@ -3079,7 +3113,7 @@ static int replay_writer_logfile_image(struct replay_writer *w, u8 *log,
 	u8 sizes[24];
 	u64 lsn;
 
-	w64(data + 8, replay_writer_lsn(w));
+	w64(data + 8, replay_writer_lsn(w, 32 + r16(log + 14) * 8 + size));
 	w16(data + r16(data + 4), sequence - 2);
 	if (replay_writer_snapshot(w, log, data, size))
 		return -1;
@@ -3088,7 +3122,7 @@ static int replay_writer_logfile_image(struct replay_writer *w, u8 *log,
 	w64(sizes, r->log_final.allocated);
 	w64(sizes + 8, r->log_final.initialized);
 	w64(sizes + 16, r->log_final.data);
-	lsn = replay_writer_lsn(w);
+	lsn = replay_writer_lsn(w, 32 + r16(log + 14) * 8 + sizeof(sizes));
 	if (replay_writer_snapshot(w, log, sizes, sizeof(sizes)))
 		return -1;
 	/* Initialize and SetNewAttributeSizes each increment the fixup sequence. */
@@ -3176,7 +3210,8 @@ static int replay_writer_images(struct replay_writer *w)
 					ret = replay_lcns(r, mirror, 0, data, image->size, TRUE);
 				goto image_out;
 			}
-			w64(data + 8, replay_writer_lsn(w));
+			w64(data + 8, replay_writer_lsn(w,
+					32 + r16(log + 14) * 8 + image->size));
 			w16(data + r16(data + 4), sequence - 1);
 			/* First execution and retries use the same page LSN and complete image. */
 			if (ntfs_mst_pre_write_fixup((NTFS_RECORD *)data, image->size) ||
@@ -3284,6 +3319,7 @@ static int replay_writer_transactions(struct replay_writer *w, u64 *lsn, u32 *le
 static int replay_build_recovery(struct ntfs_journal_replay *r)
 {
 	struct replay_writer w = { .replay = r, .tail = &r->recovery_pages };
+	struct replay_log_page *log_page;
 	u64 end, oldest, cp, ignored, lsns[4] = { 0 };
 	u32 offset, remaining, lengths[4] = { 0 }, i;
 	u8 checkpoint[64] = { 0 }, *page, *ra, *client;
@@ -3340,8 +3376,11 @@ static int replay_build_recovery(struct ntfs_journal_replay *r)
 		if (++w.available >= (r->log_size - r->first_page) / r->page_size)
 			goto out;
 	/* Stop the old restart's tail discovery before the unpublished new log. */
-	memset(page, 0xff, r->page_size);
-	if (replay_writer_page(&w, page) || replay_writer_attrs(&w, lsns, lengths) ||
+	log_page = replay_writer_page(&w);
+	if (!log_page)
+		goto out;
+	memset(log_page->data, 0xff, r->page_size);
+	if (replay_writer_attrs(&w, lsns, lengths) ||
 			replay_writer_images(&w) ||
 			replay_writer_dirty(&w, lsns + 2, lengths + 2) ||
 			replay_writer_dump(&w, ForgetTransaction, NULL, 0, &ignored) ||
@@ -3355,6 +3394,11 @@ static int replay_build_recovery(struct ntfs_journal_replay *r)
 	}
 	if (replay_writer_record(&w, checkpoint, sizeof(checkpoint), 2, 0, 0, &cp))
 		goto out;
+	for (log_page = r->recovery_pages; log_page; log_page = log_page->next)
+		if (!memcmp(log_page->data, "RCRD", 4) &&
+				ntfs_mst_pre_write_fixup((NTFS_RECORD *)log_page->data,
+					r->page_size))
+			goto out;
 	ra = r->restart_page + r16(r->restart_page + 24);
 	client = ra + r16(ra + 22) + r->client * sizeof(LOG_CLIENT_RECORD);
 	w64(ra, cp);

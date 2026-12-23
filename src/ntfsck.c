@@ -2517,6 +2517,59 @@ static int ntfsck_add_filename_to_parent(ntfs_volume *vol,
 	return STATUS_OK;
 }
 
+static void ntfsck_fix_lostfound_unpaired_names(ntfs_inode *ni,
+		ntfs_attr_search_ctx *ctx)
+{
+	ntfs_volume *vol = ni->vol;
+	ntfs_inode *lost_found = NULL;
+	ntfs_index_context *ictx;
+	FILE_NAME_ATTR *fn;
+
+	ntfs_attr_reinit_search_ctx(ctx);
+	while (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0, CASE_SENSITIVE,
+				0, NULL, 0, ctx)) {
+		fn = (FILE_NAME_ATTR *)((u8 *)ctx->attr +
+				le16_to_cpu(ctx->attr->value_offset));
+		if (fn->file_name_type == FILE_NAME_DOS &&
+		    MREF_LE(fn->parent_directory) == vol->lost_found)
+			return;
+	}
+
+	ntfs_attr_reinit_search_ctx(ctx);
+	while (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0, CASE_SENSITIVE,
+				0, NULL, 0, ctx)) {
+		fn = (FILE_NAME_ATTR *)((u8 *)ctx->attr +
+				le16_to_cpu(ctx->attr->value_offset));
+		if (fn->file_name_type != FILE_NAME_WIN32 ||
+		    MREF_LE(fn->parent_directory) != vol->lost_found)
+			continue;
+
+		if (!lost_found) {
+			lost_found = ntfsck_open_inode(vol, vol->lost_found);
+			if (!lost_found)
+				return;
+		}
+
+		ictx = ntfs_index_ctx_get(lost_found, NTFS_INDEX_I30, 4);
+		if (!ictx)
+			break;
+
+		if (!ntfs_index_lookup(fn, sizeof(FILE_NAME_ATTR), ictx) &&
+		    MREF_LE(ictx->entry->indexed_file) == ni->mft_no) {
+			ictx->entry->key.file_name.file_name_type =
+				FILE_NAME_POSIX;
+			if (!ntfsck_update_index_entry(ictx)) {
+				fn->file_name_type = FILE_NAME_POSIX;
+				ntfs_inode_mark_dirty(ctx->ntfs_ino);
+			}
+		}
+		ntfs_index_ctx_put(ictx);
+	}
+
+	if (lost_found)
+		ntfsck_close_inode(lost_found);
+}
+
 static int ntfsck_add_inode_to_lostfound(ntfs_inode *ni, FILE_NAME_ATTR *fn,
 		ntfs_attr_search_ctx *ctx)
 {
@@ -2681,7 +2734,7 @@ static int ntfsck_add_nameless_inode_to_lostfound(ntfs_inode *ni,
 	if (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY)
 		new_fn->file_attributes |= FILE_ATTR_I30_INDEX_PRESENT;
 	new_fn->file_name_length = ucs_namelen;
-	new_fn->file_name_type = FILE_NAME_WIN32;
+	new_fn->file_name_type = FILE_NAME_POSIX;
 	memcpy(new_fn->file_name, ucs_name, ucs_namelen * sizeof(ntfschar));
 
 	ntfs_attr_reinit_search_ctx(ctx);
@@ -3116,6 +3169,9 @@ add_to_lostfound:
 			}
 			break;
 		}
+
+		if (nlink)
+			ntfsck_fix_lostfound_unpaired_names(ni, ctx);
 
 		if (nlink == 0 && ni) {
 			problem_context_t pctx = {0, };

@@ -2262,6 +2262,29 @@ class JournalTests(unittest.TestCase):
                     self.replay()
                     self.assertEqual(self.image.read(5001 * self.image.cluster_size, 4), b"LIVE")
 
+    def test_stale_redo_does_not_allocate_an_empty_attribute(self):
+        journal = Journal(self.image)
+        record = self.image.record(10)
+        offset = self.image.attr(record)
+        original = bytes(record[offset + 40:offset + 64])
+        vcn, within = divmod(10 * self.image.record_size, self.image.cluster_size)
+        lcn = self.image.mft_runs[0][1] + vcn
+        live = journal.log(11, data=original, lcns=[lcn],
+                           record_off=offset, cluster_off=within // 512, vcn=vcn)
+        # A deleted index can leave historical redo with no dirty-page entry.
+        stale = journal.log(15, data=bytes(8), attr=424, lcns=[5001], vcn=1)
+        cp, _ = journal.emit([live, stale], target_vcn=vcn, target_lcns=[lcn])
+        struct.pack_into("<QQ", record, offset + 48, 4096, 4096)
+        self.image.write_record(10, record)
+        # The current checkpoint starts after both operations, but the live
+        # dirty page still requires the earlier records for redo.
+        raw = bytearray(self.image.read_stream(journal.runs, cp * PAGE, PAGE))
+        struct.pack_into("<Q", raw, 112 + 8, journal.lsn(cp))
+        journal.write_page(cp, raw)
+        self.assertIn("1 redo", self.replay())
+        self.assert_sizes(original)
+        self.replay()
+
     def test_delete_already_absent_attribute_is_noop(self):
         for undo in (False, True):
             with self.subTest(undo=undo):

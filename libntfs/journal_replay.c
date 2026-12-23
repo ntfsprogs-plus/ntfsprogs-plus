@@ -1792,15 +1792,19 @@ static int replay_apply(struct ntfs_journal_replay *r, struct replay_record *rec
 		return undo ? replay_invalid() : 0;
 	if (replay_needs_filename(log, op) && replay_note_filename(r, log))
 		return -1;
-	a = replay_attr_slot(r, r16(log + 12));
-	if (!a)
-		return -1;
 	if (!undo) {
-		int live;
-
 		d = replay_find_dirty(r, r16(log + 12), r64(log + 24), count);
 		if (!d || (rec->lsn < d->oldest && op != InitializeFileRecordSegment))
 			return 0;
+	}
+	a = replay_attr_slot(r, r16(log + 12));
+	if (!a)
+		return -1;
+	if (!a->type)
+		return replay_invalid();
+	if (!undo) {
+		int live;
+
 		live = replay_target_live(r, d, log, a, op, data, length);
 		if (live <= 0)
 			return live;

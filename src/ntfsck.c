@@ -11084,44 +11084,140 @@ static int _ntfsck_check_backup_boot(ntfs_volume *vol, s64 sector, u8 *buf)
 		return STATUS_ERROR;
 	}
 
-	if (ntfs_boot_sector_is_ntfs((NTFS_BOOT_SECTOR *)buf) == FALSE)
+	if (!ntfs_boot_sector_is_valid((NTFS_BOOT_SECTOR *)buf))
 		return STATUS_ERROR;
 
 	ntfs_fsck_set_lcnbmp_range(vol, sector >> spc_bits, 1, 1);
 	return STATUS_OK;
 }
 
-/* check boot sector backup cluster bitmap */
+/* Validate both boot sectors and repair a copy from a validated source. */
 static int ntfsck_check_backup_boot(ntfs_volume *vol)
 {
 	s64 bb_sector;	/* number of backup boot sector */
 	u8 spc_bits;	/* sector per cluster bits */
-	u8 *bb_buf;
+	u8 *bb_buf, *primary;
+	NTFS_BOOT_SECTOR *primary_bs, *backup_bs;
+	BOOL valid = FALSE;
+	BOOL primary_valid;
+	BOOL old_location = FALSE;
+	int ret = STATUS_OK;
 
 	spc_bits = vol->cluster_size_bits - vol->sector_size_bits;
 	bb_buf = ntfs_malloc(vol->sector_size);
 	if (!bb_buf)
 		return -ENOMEM;
+	primary = ntfs_malloc(vol->sector_size);
+	if (!primary) {
+		free(bb_buf);
+		return -ENOMEM;
+	}
+	if (ntfs_pread(vol->dev, 0, vol->sector_size, primary) !=
+			vol->sector_size) {
+		ntfs_log_error("Failed to read primary boot sector.\n");
+		fsck_operational_errors++;
+		ret = STATUS_ERROR;
+		goto out;
+	}
+	primary_bs = (NTFS_BOOT_SECTOR *)primary;
+	backup_bs = (NTFS_BOOT_SECTOR *)bb_buf;
+	primary_valid = ntfs_boot_sector_is_valid(primary_bs);
 
 	/* check backup boot sector located in last sector (normal) */
 	bb_sector = vol->nr_sectors;
 	if (!_ntfsck_check_backup_boot(vol, bb_sector, bb_buf)) {
-		free(bb_buf);
-		return STATUS_OK;
+		valid = TRUE;
+		goto compare;
 	}
-	/* check backup boot at last sector failed */
 
 	/* check backup boot sector located in the middle of cluster (some cases) */
 	bb_sector = (vol->nr_clusters / 2) << spc_bits;
 	if (!_ntfsck_check_backup_boot(vol, bb_sector, bb_buf)) {
 		ntfs_log_verbose("Found backup boot sector in the middle of the volume"
 				"(pos:%"PRId64").\n", bb_sector >> spc_bits);
-		free(bb_buf);
-		return STATUS_OK;
+		valid = TRUE;
+		old_location = TRUE;
 	}
 
+compare:
+	/*
+	 * An invalid checksum in the primary must not be copied to the backup.
+	 * When all preceding fields agree, a valid backup supplies just the
+	 * checksum. Keep the boot code in both sectors intact.
+	 */
+	if (!primary_valid) {
+		fsck_err_found();
+		ntfs_log_error("Primary boot sector is invalid.\n");
+		if (!valid || old_location ||
+				primary_bs->end_of_sector_marker !=
+				const_cpu_to_le16(0xaa55) ||
+				!primary_bs->checksum ||
+				le32_to_cpu(primary_bs->checksum) ==
+				ntfs_boot_sector_checksum(primary_bs) ||
+				memcmp(primary, bb_buf,
+					offsetof(NTFS_BOOT_SECTOR, checksum))) {
+			ret = STATUS_ERROR;
+			goto out;
+		}
+		ntfs_log_error("Restore the primary boot checksum from the backup? ");
+		if (!ntfs_ask_repair(vol)) {
+			ret = STATUS_ERROR;
+			goto out;
+		}
+		if (ntfs_pwrite(vol->dev, offsetof(NTFS_BOOT_SECTOR, checksum),
+				sizeof(primary_bs->checksum),
+				&backup_bs->checksum) !=
+				sizeof(primary_bs->checksum)) {
+			ret = STATUS_ERROR;
+			goto out;
+		}
+		primary_bs->checksum = backup_bs->checksum;
+		fsck_err_fixed();
+	}
+
+	/* Boot code may differ, and zero is a valid omitted checksum. */
+	if (valid && memcmp(primary, bb_buf,
+				offsetof(NTFS_BOOT_SECTOR, checksum)) == 0)
+		goto out;
+
+	fsck_err_found();
+	ntfs_log_error("Backup boot sector is %s.\n",
+			valid ? "inconsistent with the primary" : "missing or invalid");
+	/* A differing geometry may belong to another volume. */
+	if (valid && memcmp(primary + offsetof(NTFS_BOOT_SECTOR, bpb),
+				bb_buf + offsetof(NTFS_BOOT_SECTOR, bpb),
+				offsetof(NTFS_BOOT_SECTOR, volume_serial_number) -
+				offsetof(NTFS_BOOT_SECTOR, bpb))) {
+		ntfs_log_error("Backup boot geometry differs; preserving both copies.\n");
+		ret = STATUS_ERROR;
+		goto out;
+	}
+	if (old_location) {
+		ntfs_log_error("Preserving the legacy middle-sector backup.\n");
+		ret = STATUS_ERROR;
+		goto out;
+	}
+	ntfs_log_error("Copy the primary boot sector to the backup? ");
+	if (!ntfs_ask_repair(vol)) {
+		ret = STATUS_ERROR;
+		goto out;
+	}
+	bb_sector = vol->nr_sectors;
+	if (ntfs_device_size_get(vol->dev, vol->sector_size) <= bb_sector) {
+		ntfs_log_error("No sector is available for the backup boot sector.\n");
+		ret = STATUS_ERROR;
+		goto out;
+	}
+	if (ntfs_pwrite(vol->dev, bb_sector << vol->sector_size_bits,
+				vol->sector_size, primary) != vol->sector_size) {
+		ret = STATUS_ERROR;
+		goto out;
+	}
+	fsck_err_fixed();
+out:
+	free(primary);
 	free(bb_buf);
-	return STATUS_ERROR;
+	return ret;
 }
 
 /*
@@ -12615,12 +12711,16 @@ conflict_option:
 			BOOL orphan_changed = FALSE;
 			u64 deferred_errors;
 			int operational_at_start = fsck_operational_errors;
+			int boot_ret;
 
 			vol->fsck_lcn_range_dup_count = 0;
-			ntfsck_check_backup_boot(vol);
 
 			/* Open a crash-safe repair transaction before any write. */
 			if (ntfsck_begin_repair(vol))
+				goto operational_error;
+			boot_ret = ntfsck_check_backup_boot(vol);
+			if (boot_ret == -ENOMEM ||
+					fsck_operational_errors != operational_at_start)
 				goto operational_error;
 
 			/* errno is read on failure below; clear any stale value. */

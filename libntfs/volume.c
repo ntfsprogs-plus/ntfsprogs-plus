@@ -672,7 +672,7 @@ static int ntfs_volume_before_write(struct ntfs_device *dev);
 static int ntfsck_fix_boot_sector(ntfs_volume *vol, char *full_bs,
 		s64 read_sector, s64 fix_sectors, s32 sector_size)
 {
-	s64 br;
+	s64 br, bw;
 	int res;
 	s64 got_sectors;
 	le16 sector_size_le;
@@ -690,14 +690,16 @@ static int ntfsck_fix_boot_sector(ntfs_volume *vol, char *full_bs,
 	} else {
 		bs = (NTFS_BOOT_SECTOR *)full_bs;
 		got_sectors = sle64_to_cpu(bs->number_of_sectors);
-		bs->number_of_sectors = cpu_to_sle64(fix_sectors);
 		/* alignment problem on Sparc, even doing memcpy() */
 		sector_size_le = cpu_to_le16(sector_size);
 		if (!memcmp(&sector_size_le, &bs->bpb.bytes_per_sector, 2) &&
-				ntfs_boot_sector_is_ntfs(bs) &&
-				!ntfs_boot_sector_parse(vol, bs)) {
-			s64 bw;
-
+				ntfs_boot_sector_is_valid(bs)) {
+			bs->number_of_sectors = cpu_to_sle64(fix_sectors);
+			if (bs->checksum)
+				bs->checksum =
+					cpu_to_le32(ntfs_boot_sector_checksum(bs));
+			if (ntfs_boot_sector_parse(vol, bs))
+				return res;
 			ntfs_log_info("The alternate bootsector is usable\n");
 			if (fix_sectors != got_sectors)
 				ntfs_log_info("Set sector count to %lld instead of %lld\n",
@@ -740,6 +742,7 @@ static BOOL ntfsck_verify_boot_sector(ntfs_volume *vol)
 	s32 sector_size;
 	struct ntfs_device *dev = vol->dev;
 	int res = 1;
+	BOOL bad_jump;
 
 	sector_size = ntfs_device_sector_size_get(dev);
 	if (sector_size <= 0)
@@ -755,15 +758,19 @@ static BOOL ntfsck_verify_boot_sector(ntfs_volume *vol)
 		return 1;
 	}
 
-	if ((ntfs_boot->jump[0] != 0xeb) ||
+	bad_jump = (ntfs_boot->jump[0] != 0xeb) ||
 			((ntfs_boot->jump[1] != 0x52) && (ntfs_boot->jump[1] != 0x5b)) ||
-			(ntfs_boot->jump[2] != 0x90)) {
+			(ntfs_boot->jump[2] != 0x90);
+	if (bad_jump)
 		ntfs_log_error("Boot sector: Bad jump.\n");
-		ntfs_free(ntfs_boot);
-		return 1;
-	}
+	if (ntfs_boot->end_of_sector_marker !=
+			const_cpu_to_le16(0xaa55))
+		ntfs_log_error("Boot sector: Bad end marker.\n");
 
-	if (ntfs_boot_sector_is_ntfs(ntfs_boot) &&
+	if (!bad_jump &&
+			ntfs_boot->end_of_sector_marker ==
+			const_cpu_to_le16(0xaa55) &&
+			ntfs_boot_sector_is_ntfs(ntfs_boot) &&
 			(ntfs_boot_sector_parse(vol, ntfs_boot) == 0))
 		goto out;
 

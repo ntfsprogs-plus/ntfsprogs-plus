@@ -319,6 +319,91 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(result.stdout, payload)
         self.check_only(0)
 
+    def test_backup_boot_sector_is_checked_and_repaired(self):
+        for damage in ("missing", "serial"):
+            with self.subTest(damage=damage):
+                shutil.copyfile(self.pristine, self.image)
+                fixture = Image(self.image)
+                offset = IMAGE_SIZE - fixture.sector_size
+                if damage == "missing":
+                    fixture.write(offset, bytes(fixture.sector_size))
+                else:
+                    fixture.write(offset + 72, bytes(8))
+                self.check_only(4)
+                self.check_result(command("ntfsck", "-a", self.image), 1)
+                self.assertEqual(fixture.read(0, fixture.sector_size),
+                                 fixture.read(offset, fixture.sector_size))
+                self.check_only(0)
+
+    def test_truncated_image_does_not_require_backup_boot_sector(self):
+        fixture = Image(self.image)
+        for tail in (fixture.sector_size // 2, 2 * fixture.cluster_size):
+            with self.subTest(tail=tail):
+                shutil.copyfile(self.pristine, self.image)
+                size = IMAGE_SIZE - tail
+                os.truncate(self.image, size)
+                self.check_only(0)
+                self.check_result(command("ntfsck", "-a", self.image), 0)
+                self.assertEqual(self.image.stat().st_size, size)
+
+    def test_primary_boot_jump_is_recovered_from_backup(self):
+        fixture = Image(self.image)
+        fixture.write(0, bytes(3))
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", "-f", self.image), 1)
+        self.assertEqual(fixture.read(0, 3), b"\xeb\x52\x90")
+        self.check_only(0)
+
+    def test_backup_boot_end_marker_is_repaired(self):
+        fixture = Image(self.image)
+        fixture.write(IMAGE_SIZE - 2, bytes(2))
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual(fixture.read(IMAGE_SIZE - 2, 2), b"\x55\xaa")
+        self.check_only(0)
+
+    def test_primary_boot_end_marker_is_recovered(self):
+        fixture = Image(self.image)
+        fixture.write(510, bytes(2))
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", "-f", self.image), 1)
+        self.assertEqual(fixture.read(510, 2), b"\x55\xaa")
+        self.check_only(0)
+
+    def test_primary_bad_checksum_uses_valid_backup(self):
+        fixture = Image(self.image)
+        backup = fixture.read(IMAGE_SIZE - fixture.sector_size,
+                              fixture.sector_size)
+        fixture.write(80, struct.pack("<I", 1))
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual(fixture.read(80, 4), bytes(4))
+        self.assertEqual(fixture.read(IMAGE_SIZE - fixture.sector_size,
+                                      fixture.sector_size), backup)
+        self.check_only(0)
+
+    def test_both_bad_boot_checksums_are_left_for_review(self):
+        fixture = Image(self.image)
+        fixture.write(80, struct.pack("<I", 1))
+        fixture.write(IMAGE_SIZE - fixture.sector_size + 80,
+                      struct.pack("<I", 1))
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 4)
+        self.assertEqual(fixture.read(80, 4), struct.pack("<I", 1))
+        self.assertEqual(fixture.read(IMAGE_SIZE - fixture.sector_size + 80,
+                                      4), struct.pack("<I", 1))
+        self.check_only(4)
+
+    def test_valid_nonzero_boot_checksum_needs_no_repair(self):
+        fixture = Image(self.image)
+        words = struct.unpack("<20I", fixture.read(0, 80))
+        checksum = sum(words) & 0xffffffff
+        self.assertNotEqual(checksum, 0)
+        fixture.write(80, struct.pack("<I", checksum))
+        self.check_only(0)
+        self.check_result(command("ntfsck", "-a", self.image), 0)
+        self.assertEqual(fixture.read(80, 4), struct.pack("<I", checksum))
+
     def test_zero_allocated_size_preserves_data(self):
         payload = bytes(range(256)) * 64
         fixture, number = self.add_file("payload.bin", payload)

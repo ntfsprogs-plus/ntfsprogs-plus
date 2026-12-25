@@ -37,6 +37,7 @@
 #ifdef HAVE_ERRNO_H
 #include <errno.h>
 #endif
+#include <stddef.h>
 
 #include "param.h"
 #include "compat.h"
@@ -171,6 +172,36 @@ BOOL ntfs_boot_sector_is_ntfs(NTFS_BOOT_SECTOR *b)
 	ret = TRUE;
 not_ntfs:
 	return ret;
+}
+
+/* The checksum is optional, but a nonzero value must match the header. */
+u32 ntfs_boot_sector_checksum(const NTFS_BOOT_SECTOR *b)
+{
+	const u8 *bytes = (const u8 *)b;
+	u32 sum = 0;
+	size_t i;
+
+	for (i = 0; i < offsetof(NTFS_BOOT_SECTOR, checksum); i += sizeof(le32))
+		sum += (u32)bytes[i] | ((u32)bytes[i + 1] << 8) |
+			((u32)bytes[i + 2] << 16) | ((u32)bytes[i + 3] << 24);
+	return sum;
+}
+
+/* Use stricter validation when selecting a boot sector for fsck repair. */
+BOOL ntfs_boot_sector_is_valid(NTFS_BOOT_SECTOR *b)
+{
+	if (!ntfs_boot_sector_is_ntfs(b))
+		return FALSE;
+	if (b->end_of_sector_marker != const_cpu_to_le16(0xaa55)) {
+		ntfs_log_error("Invalid boot sector end marker.\n");
+		return FALSE;
+	}
+	if (b->checksum && le32_to_cpu(b->checksum) !=
+			ntfs_boot_sector_checksum(b)) {
+		ntfs_log_error("Invalid boot sector checksum.\n");
+		return FALSE;
+	}
+	return TRUE;
 }
 
 static const char *last_sector_error =

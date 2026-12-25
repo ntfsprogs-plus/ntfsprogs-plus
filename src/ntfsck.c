@@ -62,6 +62,10 @@
 /* 'FSCK_#'(6) + u64 max string(20) + 1(for NULL) */
 #define MAX_FILENAME_LEN_LOST_FOUND	(26)
 
+/* A fixup decision must precede index removal and bitmap reconciliation. */
+#define NTFSCK_RESTART_AFTER_FIXUP	2
+#define NTFSCK_UNRESOLVED_FIXUP		3
+
 /* todo: command line: (everything is optional)
  *  fsck-frontend options:
  *	-C [fd]	: display progress bar (send it to the file descriptor if specified)
@@ -170,6 +174,8 @@ static BOOL walking_system_dir;
  * release records on that evidence.
  */
 static BOOL namespace_walk_failed;
+/* Unresolved owners must retain every allocation already recorded on disk. */
+static BOOL preserve_existing_allocations;
 /* One response controls every salvageable MFT fixup in this fsck run. */
 static BOOL fixup_repair_decided;
 static BOOL fixup_repair_approved;
@@ -8333,6 +8339,8 @@ static void ntfsck_check_mft_records(ntfs_volume *vol)
 		ntfs_log_error("    could not be opened.\n");
 		ntfs_log_error("    Clear their MFT bitmap entries. Fix it? ");
 		clear_unopenable_mft = ntfs_ask_repair(vol);
+		if (!clear_unopenable_mft)
+			preserve_existing_allocations = TRUE;
 	}
 
 	while (!ntfs_list_empty(&unopenable_mft_list)) {
@@ -10485,7 +10493,7 @@ static int ntfsck_apply_bitmap(ntfs_volume *vol, ntfs_attr *na, get_bmp_func fun
 					PR_CLUSTER_BITMAP_MISMATCH, &pctx)) {
 			if (wtype == FSCK_BMP_INITIAL)
 				wcnt = ntfs_attr_pwrite(na, pos, count, disk_bm);
-			else if (block_mass_free) {
+			else if (block_mass_free || preserve_existing_allocations) {
 				/*
 				 * Consensus barrier tripped: write the OR of disk and fsck bitmaps so
 				 * that used clusters are still marked, but no cluster is freed.
@@ -10947,16 +10955,6 @@ static int ntfsck_check_orphaned_mft(ntfs_volume *vol)
 
 	progress_init(&prog, 0, orphan_cnt + 1, 1000, pb_flags);
 
-	/* check lost found directory */
-	if (!vol->lost_found && orphan_cnt > 0) {
-		root_ni = ntfsck_open_inode(vol, FILE_root);
-		if (!root_ni) {
-			ntfs_log_error("Failed to open root inode\n");
-			return STATUS_ERROR;
-		}
-		ntfsck_create_lost_found(vol, root_ni);
-		ntfsck_close_inode(root_ni);
-	}
 	progress_update(&prog, cnt);
 
 	/*
@@ -10969,6 +10967,18 @@ static int ntfsck_check_orphaned_mft(ntfs_volume *vol)
 		ntfs_log_error("    Restore their index entries to the original "
 				"parents or lost+found. Fix it? ");
 		repair_orphans = ntfs_ask_repair(vol);
+		if (!repair_orphans)
+			preserve_existing_allocations = TRUE;
+	}
+
+	if (repair_orphans && !vol->lost_found) {
+		root_ni = ntfsck_open_inode(vol, FILE_root);
+		if (!root_ni) {
+			ntfs_log_error("Failed to open root inode\n");
+			return STATUS_ERROR;
+		}
+		ntfsck_create_lost_found(vol, root_ni);
+		ntfsck_close_inode(root_ni);
 	}
 
 	/* check orphaned mft */
@@ -12075,6 +12085,7 @@ static int ntfsck_run_repair_passes(ntfs_volume *vol, BOOL *orphan_changed)
 	ntfsck_clear_orphan_list();
 	orphan_cnt = 0;
 	corrupt_nonresident_runlists = 0;
+	preserve_existing_allocations = FALSE;
 	saved_fixup_suppress = NVolFsckSuppressFixupWarn(vol);
 	NVolSetFsckSuppressFixupWarn(vol);
 
@@ -12098,6 +12109,31 @@ static int ntfsck_run_repair_passes(ntfs_volume *vol, BOOL *orphan_changed)
 
 	/* pass 1 */
 	ntfsck_scan_mft_records(vol);
+	if (fixup_salvage_candidates && ntfsck_repair_enabled()) {
+		if (!fixup_repair_decided) {
+			ntfs_log_error("NTFS fixup: %"PRIu64" salvageable MFT record(s) "
+					"were found. Recover them before changing the "
+					"namespace? ", fixup_salvage_candidates);
+			fixup_repair_approved = ntfs_ask_repair(vol);
+			fixup_repair_decided = TRUE;
+			if (fixup_repair_approved) {
+				fixup_repair_retry = TRUE;
+				ret = NTFSCK_RESTART_AFTER_FIXUP;
+				goto out;
+			}
+		}
+		/*
+		 * A declined or failed salvage leaves ownership uncertain. Never
+		 * remove its directory entry or release its MFT/cluster bits.
+		 */
+		if (!fixup_repair_approved ||
+				fixup_salvaged_records < fixup_salvage_candidates) {
+			ntfs_log_error("Leaving the namespace and allocation bitmaps "
+					"unchanged while MFT fixups remain unresolved.\n");
+			ret = NTFSCK_UNRESOLVED_FIXUP;
+			goto out;
+		}
+	}
 
 	/* pass 2 */
 	if (ntfsck_check_system_files(vol)) {
@@ -12230,7 +12266,7 @@ out:
 	vol->fsck_missing_standard_information_count = 0;
 	vol->fsck_corrupt_mft_record_count = 0;
 	vol->fsck_mft_seqno_mismatch_count = 0;
-	if (fixup_salvage_candidates) {
+	if (fixup_salvage_candidates && ret != NTFSCK_RESTART_AFTER_FIXUP) {
 		ntfs_log_error("NTFS fixup: %"PRIu64" salvageable MFT record(s) "
 				"were found", fixup_salvage_candidates);
 		if (!fixup_repair_decided) {
@@ -12589,7 +12625,19 @@ conflict_option:
 
 			/* errno is read on failure below; clear any stale value. */
 			errno = 0;
-			if (ntfsck_run_repair_passes(vol, &orphan_changed)) {
+			int pass_ret = ntfsck_run_repair_passes(vol, &orphan_changed);
+
+			if (pass_ret == NTFSCK_RESTART_AFTER_FIXUP) {
+				if (fixup_salvage_candidates >= (u64)fsck_errors)
+					fsck_errors = 0;
+				else
+					fsck_errors -= fixup_salvage_candidates;
+				fixup_repair_retry = FALSE;
+				goto next_round;
+			}
+			if (pass_ret == NTFSCK_UNRESOLVED_FIXUP)
+				goto err_out;
+			if (pass_ret) {
 				/*
 				 * The passes stopped before the end of the scan. An
 				 * open, allocation or repair write that failed during

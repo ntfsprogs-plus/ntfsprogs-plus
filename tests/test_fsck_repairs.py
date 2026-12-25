@@ -207,6 +207,15 @@ class RepairTests(unittest.TestCase):
             stream.truncate(IMAGE_SIZE)
         result = command("mkntfs", "-F", "-Q", cls.pristine)
         require(result.returncode == 0, result.stderr.decode(errors="replace"))
+        source = Path(__file__).resolve().with_name("fsck_orphan_fixture.c")
+        cls.orphan_fixture = cls.directory / "fsck_orphan_fixture"
+        result = subprocess.run(
+            ["cc", "-O2", "-I", str(source.parents[1] / "include"),
+             "-I", str(BUILD_DIR), str(source),
+             str(BUILD_DIR / "libntfs" / ".libs" / "libntfs.a"),
+             "-o", str(cls.orphan_fixture)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        require(result.returncode == 0, result.stderr.decode(errors="replace"))
 
     @classmethod
     def tearDownClass(cls):
@@ -233,6 +242,82 @@ class RepairTests(unittest.TestCase):
         result = command("ntfsck", "-n", self.image)
         self.assertEqual(hashlib.sha256(self.image.read_bytes()).digest(), before)
         return self.check_result(result, code)
+
+    def mft_bitmap_used(self, fixture, number):
+        record = fixture.record(0)
+        offset = fixture.attr(record, 0xb0)
+        if record[offset + 8]:
+            value = fixture.read_stream(fixture.runs(record, offset),
+                                        number // 8, 1)[0]
+        else:
+            value = record[offset + u16(record, offset + 20) + number // 8]
+        return bool(value & (1 << (number % 8)))
+
+    def test_recoverable_mft_fixup_keeps_file_and_clusters(self):
+        payload = bytes(range(256)) * 64
+        for damage in ("fixup", "baad"):
+            with self.subTest(damage=damage):
+                shutil.copyfile(self.pristine, self.image)
+                fixture, number = self.add_file("payload.bin", payload)
+                runs, _ = fixture.data_stream(fixture.record(number))
+                offset = 6 if damage == "fixup" else 0
+                value = b"\0\0" if damage == "fixup" else b"BAAD"
+                fixture.write_stream(fixture.mft_runs,
+                                     number * fixture.record_size + offset,
+                                     value)
+                self.check_only(4)
+                self.check_result(command("ntfsck", "-a", self.image), 1)
+                repaired = Image(self.image)
+                self.assertTrue(self.mft_bitmap_used(repaired, number))
+                for _, lcn, count in runs:
+                    for cluster in range(lcn, lcn + count):
+                        self.assertTrue(self.bitmap_cluster_used(repaired, cluster))
+                result = command("ntfscat", self.image, "/payload.bin")
+                self.check_result(result, 0)
+                self.assertEqual(result.stdout, payload)
+                self.check_only(0)
+
+    def test_declined_mft_fixup_preserves_allocation(self):
+        payload = bytes(range(256)) * 64
+        fixture, number = self.add_file("payload.bin", payload)
+        runs, _ = fixture.data_stream(fixture.record(number))
+        fixture.write_stream(fixture.mft_runs, number * fixture.record_size + 6,
+                             b"\0\0")
+        result = subprocess.run(
+            [str(BUILD_DIR / "src" / "ntfsck"), "-r", str(self.image)],
+            input=b"n\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=30, check=False)
+        self.check_result(result, 4)
+        current = Image(self.image)
+        self.assertTrue(self.mft_bitmap_used(current, number))
+        for _, lcn, count in runs:
+            for cluster in range(lcn, lcn + count):
+                self.assertTrue(self.bitmap_cluster_used(current, cluster))
+
+    def test_declined_orphan_recovery_preserves_allocation(self):
+        payload = bytes(range(256)) * 64
+        fixture, number = self.add_file("payload.bin", payload)
+        runs, _ = fixture.data_stream(fixture.record(number))
+        result = subprocess.run(
+            [str(self.orphan_fixture), str(self.image), "/payload.bin"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        self.check_result(result, 0)
+        result = subprocess.run(
+            [str(BUILD_DIR / "src" / "ntfsck"), "-r", str(self.image)],
+            input=b"y\nn\nn\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=30, check=False)
+        self.check_result(result, 4)
+        current = Image(self.image)
+        self.assertTrue(self.mft_bitmap_used(current, number))
+        for _, lcn, count in runs:
+            for cluster in range(lcn, lcn + count):
+                self.assertTrue(self.bitmap_cluster_used(current, cluster))
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        result = command("ntfscat", self.image, "/payload.bin")
+        self.check_result(result, 0)
+        self.assertEqual(result.stdout, payload)
+        self.check_only(0)
 
     def test_zero_allocated_size_preserves_data(self):
         payload = bytes(range(256)) * 64

@@ -10571,10 +10571,12 @@ static void ntfsck_verify_extent_records(ntfs_volume *vol)
 		u16 base_seq;
 		u16 extent_seq;
 		int base_used;
+		int bitmap_used;
 		BOOL orphan = FALSE;
 		problem_context_t pctx = {0, };
 
-		if (check_mftrec_in_use(vol, mft_no, 0) <= 0)
+		bitmap_used = check_mftrec_in_use(vol, mft_no, 0);
+		if (bitmap_used < 0)
 			continue;
 		if (ntfs_mft_record_read(vol, mft_no, m) ||
 				!ntfs_is_file_record(m->magic) ||
@@ -10620,6 +10622,11 @@ static void ntfsck_verify_extent_records(ntfs_volume *vol)
 					!ntfsck_attr_list_references_extent(base_ni,
 						mft_no, extent_seq))
 				orphan = TRUE;
+		} else if (!base_used &&
+				!ntfs_mft_record_read(vol, base_no, m) &&
+				(!ntfs_is_file_record(m->magic) ||
+				 !(m->flags & MFT_RECORD_IN_USE))) {
+			orphan = TRUE;
 		} else {
 			/* A free or unreadable base bitmap bit is not deletion proof. */
 			ntfs_log_error("Cannot verify extent base allocation; "
@@ -10637,6 +10644,10 @@ static void ntfsck_verify_extent_records(ntfs_volume *vol)
 		if (ntfs_fix_problem(vol, PR_ORPHANED_EXTENT_RECORD, &pctx)) {
 			if (ntfsck_check_mft_record_unused(vol, mft_no))
 				continue;
+			if (!bitmap_used) {
+				fsck_err_fixed();
+				continue;
+			}
 			if (!ntfs_bitmap_clear_bit(vol->mftbmp_na, mft_no)) {
 				ntfs_fsck_mftbmp_clear(vol, mft_no);
 				check_mftrec_in_use(vol, mft_no, 1);
@@ -16074,6 +16085,7 @@ static int ntfsck_run_repair_passes(ntfs_volume *vol, BOOL *orphan_changed)
 		ret = -1;
 		goto out;
 	}
+	ntfsck_verify_extent_records(vol);
 	/* Apply non-corrupt deferred index repairs after orphan recovery. */
 	ntfsck_apply_deferred_index_repairs(vol, FALSE);
 

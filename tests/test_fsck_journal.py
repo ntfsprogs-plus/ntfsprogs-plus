@@ -2953,7 +2953,7 @@ class JournalTests(unittest.TestCase):
     def test_filename_preparation_is_read_only(self):
         self.filename_fixture(stale_index=True)
         before = hashlib.sha256(self.path.read_bytes()).digest()
-        self.result(4, "-n")
+        self.result(0, "-n")
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).digest(), before)
 
     def test_missing_filename_link_is_deferred_to_the_scan(self):

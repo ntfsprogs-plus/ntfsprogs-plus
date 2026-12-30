@@ -150,6 +150,24 @@ static int __metadata(ntfs_volume *vol, u64 num)
 	return 0;
 }
 
+static ATTR_RECORD *find_raw_file_name(MFT_RECORD *m)
+{
+	u32 off = le16_to_cpu(m->attrs_offset);
+	u32 end = le32_to_cpu(m->bytes_in_use);
+	ATTR_RECORD *a;
+
+	while (off + offsetof(ATTR_RECORD, resident_end) <= end) {
+		a = (ATTR_RECORD *)((u8 *)m + off);
+		if (a->type == AT_END || !a->length ||
+				le32_to_cpu(a->type) > le32_to_cpu(AT_FILE_NAME))
+			break;
+		if (a->type == AT_FILE_NAME)
+			return a->non_resident ? NULL : a;
+		off += le32_to_cpu(a->length);
+	}
+	return NULL;
+}
+
 /**
  * utils_is_system_metadata - Determine if an inode is a filesystem record
  * @inode:  An ntfs inode to be tested
@@ -192,7 +210,8 @@ int utils_is_system_metadata(ntfs_inode *inode)
 			return 1;
 	}
 
-	rec = find_first_inode_attribute(AT_FILE_NAME, inode);
+	rec = file && !NInoAttrList(inode) ? find_raw_file_name(file) :
+		find_first_inode_attribute(AT_FILE_NAME, inode);
 	if (!rec)
 		return -1;
 

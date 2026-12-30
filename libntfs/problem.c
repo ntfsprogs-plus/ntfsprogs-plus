@@ -483,6 +483,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_MFT_RECORD_NUMBER_MISMATCH,
 		"Inode(@In): MFT record stores a wrong record number. Correct it",
 	},
+	{ PR_EA_INFO_MISMATCH,
+		"Inode(@In): $EA_INFORMATION does not match $EA. Recompute it",
+	},
 	{ 0, },
 };
 

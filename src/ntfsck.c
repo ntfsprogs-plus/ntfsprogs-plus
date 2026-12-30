@@ -2971,7 +2971,7 @@ static int ntfsck_add_nameless_inode_to_lostfound(ntfs_inode *ni,
 	if (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY)
 		new_fn->file_attributes |= FILE_ATTR_I30_INDEX_PRESENT;
 	new_fn->file_name_length = ucs_namelen;
-	new_fn->file_name_type = FILE_NAME_WIN32;
+	new_fn->file_name_type = FILE_NAME_POSIX;
 	memcpy(new_fn->file_name, ucs_name, ucs_namelen * sizeof(ntfschar));
 
 	ntfs_attr_reinit_search_ctx(ctx);

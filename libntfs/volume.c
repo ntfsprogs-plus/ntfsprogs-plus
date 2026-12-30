@@ -1977,22 +1977,36 @@ static const unsigned char ntfs_attrdef_default[2560] = {
 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
-/*
- * ntfs_attrdef_default_flags - canonical $AttrDef flags for a standard type
- *
- * Returns the flags the default NTFS 3.x table assigns to @type, or (le32)~0
- * when @type is not one of the fixed standard entries (a user-defined or
- * newer-version attribute we have no reference for).
- */
-static le32 ntfs_attrdef_default_flags(le32 type)
+static const ATTR_DEF *ntfs_attrdef_default_entry(le32 type)
 {
 	const ATTR_DEF *ad = (const ATTR_DEF *)ntfs_attrdef_default;
 	const u8 *end = ntfs_attrdef_default + sizeof(ntfs_attrdef_default);
 
 	for (; (const u8 *)ad + sizeof(ATTR_DEF) <= end && ad->type; ++ad)
 		if (ad->type == type)
-			return ad->flags;
-	return cpu_to_le32(~0U);
+			return ad;
+	return NULL;
+}
+
+static BOOL ntfs_attrdef_entry_matches(const ATTR_DEF *ad,
+		const ATTR_DEF *def)
+{
+	s64 min_size = sle64_to_cpu(ad->min_size);
+	s64 max_size = sle64_to_cpu(ad->max_size);
+	s64 def_max = sle64_to_cpu(def->max_size);
+	int n;
+
+	for (n = 0; n < 0x40 && def->name[n]; n++)
+		;
+	if (memcmp(ad->name, def->name, min(n + 1, 0x40) * sizeof(ntfschar)))
+		return FALSE;
+	if (ad->flags != def->flags)
+		return FALSE;
+	if (min_size > sle64_to_cpu(def->min_size))
+		return FALSE;
+	if (max_size >= 0 && (def_max < 0 || max_size < def_max))
+		return FALSE;
+	return TRUE;
 }
 
 /*
@@ -2009,39 +2023,52 @@ static le32 ntfs_attrdef_default_flags(le32 type)
  *     real NTFS version, so a mismatch means corruption),
  *   - the fundamental types $STANDARD_INFORMATION/$FILE_NAME/$DATA are present.
  *
- * Returns TRUE when the table is usable, FALSE when it is definitely corrupt.
+ * Returns 0 when the table is usable, or the problem code when it is corrupt.
  */
-static BOOL ntfs_attrdef_check(const ntfs_volume *vol)
+static problem_code_t ntfs_attrdef_check(const ntfs_volume *vol)
 {
 	const ATTR_DEF *ad;
 	const u8 *base = (const u8 *)vol->attrdef;
 	s32 len = vol->attrdef_len;
 	u32 prev_type = 0;
+	int entries = 0, def_entries = 0;
+	BOOL ntfs3 = vol->major_ver >= 3;
+	BOOL terminated = FALSE;
 	BOOL have_si = FALSE, have_fn = FALSE, have_data = FALSE;
 
-	if (!base || len < (s32)sizeof(ATTR_DEF))
-		return FALSE;
+	if (!base)
+		return PR_ATTRDEF_UNREADABLE;
+	if (len % sizeof(ATTR_DEF))
+		return PR_ATTRDEF_LENGTH_INVALID;
+	if (len < (s32)sizeof(ATTR_DEF))
+		return PR_ATTRDEF_CORRUPTED;
 
 	for (ad = vol->attrdef;
-			(((const u8 *)ad - base) + (s32)sizeof(ATTR_DEF) <= len)
-				&& ad->type;
+			((const u8 *)ad - base) + (s32)sizeof(ATTR_DEF) <= len;
 			++ad) {
 		u32 type = le32_to_cpu(ad->type);
 		s64 min_size = sle64_to_cpu(ad->min_size);
 		s64 max_size = sle64_to_cpu(ad->max_size);
-		le32 def_flags = ntfs_attrdef_default_flags(ad->type);
+		const ATTR_DEF *def = ntfs_attrdef_default_entry(ad->type);
 
+		if (!type) {
+			terminated = TRUE;
+			break;
+		}
 		if (type <= prev_type)		/* must be sorted, no duplicates */
-			return FALSE;
+			return PR_ATTRDEF_CORRUPTED;
 		prev_type = type;
 
 		if (min_size < 0)
-			return FALSE;
+			return PR_ATTRDEF_CORRUPTED;
 		if (max_size >= 0 && min_size > max_size)
-			return FALSE;
+			return PR_ATTRDEF_CORRUPTED;
 
-		if (def_flags != cpu_to_le32(~0U) && ad->flags != def_flags)
-			return FALSE;
+		if (def && ad->flags != def->flags)
+			return PR_ATTRDEF_CORRUPTED;
+		if (ntfs3 && (!def || !ntfs_attrdef_entry_matches(ad, def)))
+			return PR_ATTRDEF_CORRUPTED;
+		entries++;
 
 		if (type == le32_to_cpu(AT_STANDARD_INFORMATION))
 			have_si = TRUE;
@@ -2051,7 +2078,15 @@ static BOOL ntfs_attrdef_check(const ntfs_volume *vol)
 			have_data = TRUE;
 	}
 
-	return have_si && have_fn && have_data;
+	if (!have_si || !have_fn || !have_data)
+		return PR_ATTRDEF_CORRUPTED;
+	if (ntfs3) {
+		for (ad = (const ATTR_DEF *)ntfs_attrdef_default; ad->type; ++ad)
+			def_entries++;
+		if (!terminated || entries != def_entries)
+			return PR_ATTRDEF_CORRUPTED;
+	}
+	return 0;
 }
 
 /*
@@ -2212,6 +2247,7 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 	u32 u;
 	BOOL need_fallback_ro;
 	BOOL vol_info_fix = FALSE;
+	problem_code_t attrdef_problem;
 	problem_context_t pctx = {0, };
 
 	need_fallback_ro = FALSE;
@@ -2623,12 +2659,13 @@ vol_info_done:
 	 * mis-drive every attribute bound/resident check the fsck passes make, so in
 	 * fsck mode regenerate the default table.
 	 */
-	if (!vol->attrdef || !ntfs_attrdef_check(vol)) {
+	attrdef_problem = ntfs_attrdef_check(vol);
+	if (attrdef_problem) {
 		if (NVolFsck(vol)) {
 			int write_failures = fsck_write_failures;
 
 			fsck_err_found();
-			if (!ntfs_fix_problem(vol, PR_ATTRDEF_CORRUPTED, &pctx)) {
+			if (!ntfs_fix_problem(vol, attrdef_problem, &pctx)) {
 				ntfs_log_error("Corrupted file $AttrDef\n");
 			} else if (!ntfs_attrdef_repair(vol)) {
 				ntfs_log_info("$AttrDef regenerated from the "

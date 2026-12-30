@@ -391,6 +391,12 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_UPCASE_CONTENT_CORRUPTED,
 		"$UpCase table content is not a valid upcase table. Rebuild the default table",
 	},
+	{ PR_ATTRDEF_UNREADABLE,
+		"$AttrDef table cannot be read. Rebuild the default table",
+	},
+	{ PR_ATTRDEF_LENGTH_INVALID,
+		"$AttrDef length is not a multiple of the entry size. Rebuild the default table",
+	},
 	{ 0, },
 };
 

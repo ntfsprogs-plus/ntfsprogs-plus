@@ -1208,6 +1208,23 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(result.stdout, payload)
         self.check_only(0)
 
+    def test_in_use_record_with_clear_mft_bitmap_bit_is_kept(self):
+        payload = bytes(range(256)) * 64
+        fixture, number = self.add_file("payload.bin", payload)
+        runs, _ = fixture.data_stream(fixture.record(number))
+        self.clear_mft_bitmap_bit(fixture, number)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        repaired = Image(self.image)
+        self.assertTrue(self.mft_bitmap_used(repaired, number))
+        for _, lcn, count in runs:
+            for cluster in range(lcn, lcn + count):
+                self.assertTrue(self.bitmap_cluster_used(repaired, cluster))
+        result = command("ntfscat", self.image, "/payload.bin")
+        self.check_result(result, 0)
+        self.assertEqual(result.stdout, payload)
+        self.check_only(0)
+
     def test_badclus_missing_mft_bitmap_bit_is_restored(self):
         fixture = self.install_badclus([5000])
         self.clear_mft_bitmap_bit(fixture, 8)

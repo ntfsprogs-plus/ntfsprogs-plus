@@ -5141,13 +5141,18 @@ static int ntfsck_check_directory(ntfs_inode *ni)
 			goto check_next;
 		}
 
-		/* only $BITMAP exist, remove it */
+		ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, NULL,
+				NULL, NULL);
+		fsck_err_found();
+		if (!ntfs_fix_problem(ni->vol, PR_IDX_BITMAP_WITHOUT_IA, &pctx))
+			goto out;
 		if (ntfs_attr_rm(bm_na)) {
 			ntfs_log_error("Failed to remove $BITMAP attr. of "
 					" inode(%"PRId64")\n", ni->mft_no);
 			ret = STATUS_ERROR;
 			goto out;
 		}
+		fsck_err_fixed();
 		ntfs_attr_close(bm_na);
 		bm_na = NULL;
 		goto check_next;
@@ -5165,27 +5170,49 @@ static int ntfsck_check_directory(ntfs_inode *ni)
 	 * TODO: is it possible multiple $BITMAP attrib in inode?
 	 */
 	bm_na = ntfs_attr_open(ni, AT_BITMAP, NTFS_INDEX_I30, 4);
-	if (!bm_na) {
-		u8 bmp[8];
+	if (!bm_na && ia_na->allocated_size) {
+		u32 block_size = ni->vol->indx_record_size;
+		s64 blocks, bmp_size;
+		u8 *bmp;
 
-		ntfs_log_perror("Failed to open $BITMAP of inode(%"PRIu64")",
-				ni->mft_no);
+		ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, NULL,
+				NULL, NULL);
+		fsck_err_found();
+		if (!ntfs_fix_problem(ni->vol, PR_IDX_BITMAP_MISSING, &pctx))
+			goto out;
 
-		memset(bmp, 0, sizeof(bmp));
-		if (ntfs_attr_add(ni, AT_BITMAP, NTFS_INDEX_I30, 4, bmp,
-					sizeof(bmp))) {
-			ntfs_log_perror("Failed to add AT_BITMAP");
+		blocks = ia_na->allocated_size / block_size;
+		bmp_size = ((blocks + 7) / 8 + 7) & ~7;
+		if (!bmp_size)
+			bmp_size = 8;
+		bmp = ntfs_calloc(bmp_size);
+		if (!bmp) {
 			ret = STATUS_ERROR;
 			goto out;
 		}
+		memset(bmp, 0xff, blocks / 8);
+		if (blocks % 8)
+			bmp[blocks / 8] = (1 << (blocks % 8)) - 1;
+		if (ntfs_attr_add(ni, AT_BITMAP, NTFS_INDEX_I30, 4, bmp,
+					bmp_size)) {
+			ntfs_log_perror("Failed to add AT_BITMAP");
+			free(bmp);
+			ret = STATUS_ERROR;
+			goto out;
+		}
+		free(bmp);
+		fsck_err_fixed();
 	}
 
 check_next:
-	/* $INDEX_ALLOCATION actual size is zero, remove it with $BITMAP */
 	if (ia_na && ia_na->allocated_size == 0) {
-		ntfs_attr_rm(ia_na);
-		if (bm_na)
-			ntfs_attr_rm(bm_na);
+		ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, NULL,
+				NULL, NULL);
+		fsck_err_found();
+		if (ntfs_fix_problem(ni->vol, PR_IDX_IA_EMPTY, &pctx) &&
+				!ntfs_attr_rm(ia_na) &&
+				(!bm_na || !ntfs_attr_rm(bm_na)))
+			fsck_err_fixed();
 	}
 
 out:

@@ -34,6 +34,7 @@
 #endif
 #ifdef HAVE_STRING_H
 #include <string.h>
+#include <ctype.h>
 #endif
 #ifdef HAVE_FCNTL_H
 #include <fcntl.h>
@@ -71,6 +72,7 @@
 #include "logfile.h"
 #include "dir.h"
 #include "logging.h"
+#include "mst.h"
 #include "cache.h"
 #include "realpath.h"
 #include "misc.h"
@@ -1439,6 +1441,74 @@ out:
  * Return:  inode  Success, hiberfil.sys is valid
  *	    NULL   hiberfil.sys doesn't exist or some other error occurred
  */
+static u64 ntfs_hiberfile_scan(ntfs_volume *vol, const char *name)
+{
+	size_t len = strlen(name);
+	MFT_RECORD *m;
+	s64 nr, rec;
+	u64 found = (u64)-1;
+
+	if (!vol->mft_na) {
+		errno = EIO;
+		return found;
+	}
+	m = ntfs_malloc(vol->mft_record_size);
+	if (!m)
+		return found;
+	nr = vol->mft_na->initialized_size >> vol->mft_record_size_bits;
+	for (rec = FILE_first_user; rec < nr && found == (u64)-1; rec++) {
+		ATTR_RECORD *a;
+		u32 off;
+
+		if (ntfs_attr_pread(vol->mft_na, rec << vol->mft_record_size_bits,
+					vol->mft_record_size, m) != vol->mft_record_size ||
+				ntfs_mst_post_read_fixup((NTFS_RECORD *)m,
+					vol->mft_record_size) ||
+				!ntfs_is_file_record(m->magic) ||
+				!(m->flags & MFT_RECORD_IN_USE) || m->base_mft_record ||
+				le32_to_cpu(m->bytes_in_use) > vol->mft_record_size)
+			continue;
+		off = le16_to_cpu(m->attrs_offset);
+		while (off + offsetof(ATTR_RECORD, resident_end) <=
+				le32_to_cpu(m->bytes_in_use)) {
+			FILE_NAME_ATTR *fn;
+			size_t i;
+
+			a = (ATTR_RECORD *)((u8 *)m + off);
+			if (a->type == AT_END ||
+					le32_to_cpu(a->length) <
+					offsetof(ATTR_RECORD, resident_end) ||
+					off + le32_to_cpu(a->length) >
+					le32_to_cpu(m->bytes_in_use))
+				break;
+			off += le32_to_cpu(a->length);
+			if (a->type != AT_FILE_NAME || a->non_resident ||
+					le16_to_cpu(a->value_offset) +
+					sizeof(FILE_NAME_ATTR) + len * 2 >
+					le32_to_cpu(a->length))
+				continue;
+			fn = (FILE_NAME_ATTR *)((u8 *)a +
+					le16_to_cpu(a->value_offset));
+			if (MREF_LE(fn->parent_directory) != FILE_root ||
+					fn->file_name_length != len)
+				continue;
+			for (i = 0; i < len; i++)
+				if (le16_to_cpu(fn->file_name[i]) > 0x7f ||
+						tolower(le16_to_cpu(fn->file_name[i])) !=
+						tolower((unsigned char)name[i]))
+					break;
+			if (i == len) {
+				found = rec;
+				break;
+			}
+		}
+	}
+	free(m);
+	if (found == (u64)-1)
+		errno = ENOENT;
+	return found;
+}
+
 static ntfs_inode *ntfs_hiberfile_open(ntfs_volume *vol)
 {
 	u64 inode;
@@ -1466,6 +1536,8 @@ static ntfs_inode *ntfs_hiberfile_open(ntfs_volume *vol)
 	}
 
 	inode = ntfs_inode_lookup_by_name(ni_root, unicode, unicode_len);
+	if (inode == (u64)-1 && errno != ENOENT)
+		inode = ntfs_hiberfile_scan(vol, hiberfile);
 	if (inode == (u64)-1) {
 		ntfs_log_debug("Couldn't find file '%s'.\n", hiberfile);
 		goto out;

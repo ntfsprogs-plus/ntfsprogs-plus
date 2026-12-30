@@ -6183,7 +6183,54 @@ static void ntfsck_put_sii_ctx(void)
 	ntfsck_sii_ctx_tried = FALSE;
 }
 
-static void ntfsck_check_security_id(ntfs_inode *ni)
+static BOOL ntfsck_security_id_defined(ntfs_index_context *sii, le32 id)
+{
+	SII_INDEX_KEY key;
+
+	if (!id)
+		return FALSE;
+	ntfs_index_ctx_reinit(sii);
+	key.security_id = id;
+	return !ntfs_index_lookup(&key, sizeof(key), sii);
+}
+
+static le32 ntfsck_fallback_security_id(ntfs_inode *ni,
+		ntfs_inode *parent_ni, ntfs_index_context *sii)
+{
+	ntfs_attr_search_ctx *ctx;
+	ntfs_inode *parent;
+	le32 id = const_cpu_to_le32(0);
+	u64 parent_mref = 0;
+
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (ctx) {
+		if (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0,
+					CASE_SENSITIVE, 0, NULL, 0, ctx) &&
+				!ctx->attr->non_resident)
+			parent_mref = le64_to_cpu(((FILE_NAME_ATTR *)
+					((u8 *)ctx->attr +
+					 le16_to_cpu(ctx->attr->value_offset)))->
+					parent_directory);
+		ntfs_attr_put_search_ctx(ctx);
+	}
+	if (parent_ni && parent_ni->mft_no == MREF(parent_mref)) {
+		id = parent_ni->security_id;
+	} else if (parent_mref && MREF(parent_mref) != ni->mft_no) {
+		parent = ntfs_inode_open(ni->vol, MREF(parent_mref));
+		if (parent) {
+			id = parent->security_id;
+			ntfs_inode_close(parent);
+		}
+	}
+	if (ntfsck_security_id_defined(sii, id))
+		return id;
+	id = const_cpu_to_le32(0x100);
+	if (ntfsck_security_id_defined(sii, id))
+		return id;
+	return const_cpu_to_le32(0);
+}
+
+static void ntfsck_check_security_id(ntfs_inode *ni, ntfs_inode *parent_ni)
 {
 	ntfs_volume *vol = ni->vol;
 	ntfs_index_context *sii;
@@ -6209,7 +6256,7 @@ static void ntfsck_check_security_id(ntfs_inode *ni)
 	if (!ntfs_fix_problem(vol, PR_MFT_SECURITY_ID_DANGLING, &pctx))
 		return;
 
-	ni->security_id = const_cpu_to_le32(0);
+	ni->security_id = ntfsck_fallback_security_id(ni, parent_ni, sii);
 	ntfs_inode_mark_dirty(ni);
 	fsck_err_fixed();
 }
@@ -7131,7 +7178,7 @@ static int ntfsck_check_inode(ntfs_inode *ni, INDEX_ENTRY *ie,
 	ntfsck_check_object_id(ni);
 
 	/* validate $SI security_id against $Secure's $SII index */
-	ntfsck_check_security_id(ni);
+	ntfsck_check_security_id(ni, ictx->ni);
 
 	/* validate $SI usn against $Extend/$UsnJrnl */
 	ntfsck_check_usn(ni);
@@ -7317,7 +7364,7 @@ static int ntfsck_check_orphan_inode(ntfs_inode *parent_ni, ntfs_inode *ni)
 	ntfsck_check_ea(ni);
 	ntfsck_check_reparse(ni);
 	ntfsck_check_object_id(ni);
-	ntfsck_check_security_id(ni);
+	ntfsck_check_security_id(ni, parent_ni);
 	ntfsck_check_usn(ni);
 	ntfsck_check_compressed(ni);
 

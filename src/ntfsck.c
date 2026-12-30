@@ -5663,10 +5663,14 @@ init_all:
 
 static int ntfsck_check_file(ntfs_inode *ni)
 {
+	static ntfschar efs_name[] = { const_cpu_to_le16('$'),
+		const_cpu_to_le16('E'), const_cpu_to_le16('F'),
+		const_cpu_to_le16('S') };
 	ntfs_attr_search_ctx *ctx;
 	ntfs_volume *vol;
 	ATTR_RECORD *a;
 	le16 mask;
+	le32 si_flags;
 	problem_context_t pctx = {0, };
 
 	if (!ni)
@@ -5732,9 +5736,24 @@ static int ntfsck_check_file(ntfs_inode *ni)
 	 * streams re-derive their compression state from the inode flags on every
 	 * open.
 	 */
+	if ((a->flags & ATTR_IS_ENCRYPTED) &&
+			!ntfs_attr_exist(ni, AT_LOGGED_UTILITY_STREAM,
+				efs_name, 4)) {
+		fsck_err_found();
+		if (ntfs_fix_problem(vol, PR_ATTR_DATA_FLAGS_CORRUPTED,
+					&pctx)) {
+			a->flags &= ~ATTR_IS_ENCRYPTED;
+			ntfs_inode_mark_dirty(ctx->ntfs_ino);
+			fsck_err_fixed();
+		}
+	}
+
+	si_flags = a->flags & ATTR_IS_SPARSE ? FILE_ATTR_SPARSE_FILE : 0;
 	if ((a->flags & ATTR_IS_COMPRESSED) &&
 			(a->non_resident ? a->initialized_size != 0 :
-					   a->value_length != 0)) {
+					   a->value_length != 0))
+		si_flags |= FILE_ATTR_COMPRESSED;
+	if (si_flags) {
 		STANDARD_INFORMATION *si;
 
 		ntfs_attr_reinit_search_ctx(ctx);
@@ -5746,12 +5765,12 @@ static int ntfsck_check_file(ntfs_inode *ni)
 		si = ctx->attr->non_resident ? NULL :
 			(STANDARD_INFORMATION *)((u8 *)ctx->attr +
 				le16_to_cpu(ctx->attr->value_offset));
-		if (si && !(si->file_attributes & FILE_ATTR_COMPRESSED)) {
+		if (si && (si->file_attributes & si_flags) != si_flags) {
 			fsck_err_found();
 			if (ntfs_fix_problem(vol, PR_ATTR_SI_FLAG_MISMATCH,
 						&pctx)) {
-				si->file_attributes |= FILE_ATTR_COMPRESSED;
-				ni->flags |= FILE_ATTR_COMPRESSED;
+				si->file_attributes |= si_flags;
+				ni->flags |= si_flags;
 				ntfs_inode_mark_dirty(ctx->ntfs_ino);
 				NInoFileNameSetDirty(ni);
 				fsck_err_fixed();

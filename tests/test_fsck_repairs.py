@@ -1343,6 +1343,20 @@ class RepairTests(unittest.TestCase):
         fixture.write_record(number, record)
         return field
 
+    def test_data_encrypted_and_sparse_flags_follow_chkdsk(self):
+        fixture, number = self.add_file("flags.bin", b"small")
+        record = fixture.record(number)
+        offset = fixture.attr(record)
+        struct.pack_into("<H", record, offset + 12, 0xc000)
+        fixture.write_record(number, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        record = Image(self.image).record(number)
+        self.assertEqual(u16(record, Image.attr(record) + 12), 0x8000)
+        si = Image.attr(record, 0x10)
+        self.assertTrue(u32(record, si + u16(record, si + 20) + 32) & 0x200)
+        self.check_only(0)
+
     def test_documented_windows_si_flags_are_kept(self):
         # Windows sets documented attribute bits outside FILE_ATTR_VALID_FLAGS:
         # 0x120020 (ARCHIVE | NO_SCRUB_DATA | UNPINNED) was found on a real

@@ -2322,6 +2322,43 @@ class JournalTests(unittest.TestCase):
                 self.result(0, "-n")
                 self.assertEqual(self.quota_defaults_flags(24) & 0x200, 0x200)
 
+    def quota_entry_ids(self, number, index):
+        self.image = fixtures.Image(self.path)
+        record = self.image.record(number)
+        attr = self.image.attr(record, 0x90, index)
+        header = attr + fixtures.u16(record, attr + 20) + 16
+        entry = header + fixtures.u32(record, header)
+        ids = []
+        while not fixtures.u16(record, entry + 12) & 2:
+            key = entry + 16
+            if index == "$Q":
+                ids.append(fixtures.u32(record, key))
+            else:
+                ids.append(fixtures.u32(record, entry + fixtures.u16(record, entry)))
+            entry += fixtures.u16(record, entry + 8)
+        return ids
+
+    def test_partial_extend_file_is_kept(self):
+        self.fixture_operation("--rmindex", self.path, 24, "$O")
+        output = self.result(4, "-n")
+        self.assertIn("$Quota is missing a view index", output)
+        self.assertNotIn("more than one", output)
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(self.extend_names(), ["$ObjId", "$Quota", "$Reparse"])
+        self.assertEqual(self.image.find("$Quota"), 24)
+        self.assertEqual(self.quota_entry_ids(24, "$Q"), [1, 0x100])
+        self.assertEqual(self.quota_entry_ids(24, "$O"), [0x100])
+        self.assertEqual(self.quota_defaults_flags(24) & 0x200, 0x200)
+
+    def test_only_extend_file_gets_its_index_back(self):
+        self.object_id_file("objid.bin", bytes(range(1, 17)))
+        self.fixture_operation("--rmindex", self.path, 25, "$O")
+        self.result(4, "-n")
+        self.assertIn("$ObjId is missing a view index", self.result(1))
+        self.result(0, "-n")
+        self.assertEqual(fixtures.Image(self.path).find("$ObjId"), 25)
+
     def filename_parents(self, number):
         record = self.image.record(number)
         parents = []

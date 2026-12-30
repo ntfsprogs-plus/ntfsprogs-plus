@@ -7223,20 +7223,42 @@ err:
 	return -1;
 }
 
-static BOOL ntfsck_extend_file_valid(ntfs_inode *ni,
+static int ntfsck_extend_file_score(ntfs_inode *ni,
 		const struct ntfsck_extend_file *f)
 {
 	ntfschar J[2] = { const_cpu_to_le16('$'), const_cpu_to_le16('J') };
+	int i, found = 0;
+
+	if (ni->mrec->base_mft_record ||
+			(ni->mrec->flags & MFT_RECORD_IS_DIRECTORY))
+		return -1;
+	if (!f->nr_indexes)
+		return ntfs_attr_exist(ni, AT_DATA, J, 2) ? 2 : 0;
+	for (i = 0; i < f->nr_indexes; i++)
+		if (ntfs_attr_exist(ni, AT_INDEX_ROOT, f->index_name[i], 2))
+			found++;
+	return found == f->nr_indexes ? 2 : found ? 1 : 0;
+}
+
+static void ntfsck_check_extend_file_indexes(ntfs_inode *ni,
+		const struct ntfsck_extend_file *f)
+{
+	problem_context_t pctx = {0, };
 	int i;
 
-	if (ni->mrec->base_mft_record)
-		return FALSE;
-	if (!f->nr_indexes)
-		return ntfs_attr_exist(ni, AT_DATA, J, 2);
-	for (i = 0; i < f->nr_indexes; i++)
-		if (!ntfs_attr_exist(ni, AT_INDEX_ROOT, f->index_name[i], 2))
-			return FALSE;
-	return TRUE;
+	for (i = 0; i < f->nr_indexes; i++) {
+		if (ntfs_attr_exist(ni, AT_INDEX_ROOT, f->index_name[i], 2))
+			continue;
+		pctx.ni = ni;
+		pctx.filename = (char *)f->name;
+		fsck_err_found();
+		if (ntfs_fix_problem(ni->vol, PR_EXTEND_FILE_INDEX_MISSING,
+					&pctx) &&
+				!ntfsck_add_view_index_root(ni,
+					f->index_name[i], 2, AT_UNUSED,
+					f->collation[i]))
+			fsck_err_fixed();
+	}
 }
 
 static void ntfsck_check_extend_file_flags(ntfs_inode *ni,
@@ -7808,26 +7830,29 @@ static void ntfsck_check_extend_files(ntfs_volume *vol)
 
 	for (f = 0; f < NTFSCK_NR_EXTEND_FILES; f++) {
 		const struct ntfsck_extend_file *file = &ntfsck_extend_files[f];
-		int kept = -1, first = -1;
-		BOOL exact = FALSE;
+		int kept = -1, best = -1, count = 0;
 
-		for (i = 0; i < nr && !exact; i++) {
+		for (i = 0; i < nr; i++) {
 			ntfs_inode *ni;
+			int score;
 
 			if (entries[i].file != f)
 				continue;
+			count++;
 			ni = ntfsck_open_inode(vol, MREF(entries[i].mref));
-			if (ni && ntfsck_extend_file_valid(ni, file)) {
-				exact = entries[i].exact;
-				if (kept < 0 || exact)
-					kept = i;
-			} else if (ni && first < 0) {
-				first = i;
+			if (!ni)
+				continue;
+			score = ntfsck_extend_file_score(ni, file);
+			if (score > best || (score == best && score >= 0 &&
+						entries[i].exact &&
+						!entries[kept].exact)) {
+				kept = i;
+				best = score;
 			}
 			ntfsck_close_inode(ni);
 		}
-		if (kept < 0 && !file->create)
-			kept = first;
+		if (best == 0 && file->create && count > 1)
+			kept = -1;
 
 		for (i = 0; i < nr; i++) {
 			ntfs_inode *ni;
@@ -7854,6 +7879,7 @@ static void ntfsck_check_extend_files(ntfs_volume *vol)
 			ni = ntfsck_open_inode(vol, MREF(entries[kept].mref));
 			if (!ni)
 				continue;
+			ntfsck_check_extend_file_indexes(ni, file);
 			ntfsck_check_extend_file_flags(ni, file);
 			if (f == NTFSCK_EXTEND_QUOTA)
 				quota_ni = ni;

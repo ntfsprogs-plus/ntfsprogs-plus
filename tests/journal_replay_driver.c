@@ -439,6 +439,33 @@ static int fixture_addindex(char **argv)
 	return ret ? 1 : 0;
 }
 
+static int fixture_rmindex(char **argv)
+{
+	ntfs_volume *vol = ntfs_mount(argv[2], 0);
+	ntfs_inode *ni;
+	ntfs_attr *na = NULL;
+	ntfschar *name = NULL;
+	int name_len, ret = -1;
+
+	if (!vol)
+		return 2;
+	name_len = ntfs_mbstoucs(argv[4], &name);
+	ni = ntfs_inode_open(vol, strtoull(argv[3], NULL, 10));
+	if (ni && name_len > 0)
+		na = ntfs_attr_open(ni, AT_INDEX_ROOT, name, name_len);
+	if (na) {
+		ret = ntfs_attr_rm(na);
+		ntfs_attr_close(na);
+	}
+	free(name);
+	if (ntfs_inode_close(ni))
+		ret = -1;
+	errno = 0;
+	if (ntfs_umount(vol, FALSE))
+		ret = -1;
+	return ret ? 1 : 0;
+}
+
 static int fixture_usnjrnl(char **argv)
 {
 	ntfs_volume *vol = ntfs_mount(argv[2], 0);
@@ -533,6 +560,8 @@ int main(int argc, char **argv)
 		return fixture_objid(argv);
 	if (argc == 5 && !strcmp(argv[1], "--unlink"))
 		return fixture_unlink(argv);
+	if (argc == 5 && !strcmp(argv[1], "--rmindex"))
+		return fixture_rmindex(argv);
 	if (argc == 5 && !strcmp(argv[1], "--addindex"))
 		return fixture_addindex(argv);
 	if (argc == 6 && !strcmp(argv[1], "--viewdel"))

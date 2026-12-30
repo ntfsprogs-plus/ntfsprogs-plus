@@ -1872,6 +1872,47 @@ class JournalTests(unittest.TestCase):
                 self.assertNotIn(b"again", listing.stdout)
                 self.assertNotIn(b"loop", listing.stdout)
 
+    def root_entries(self, record):
+        attr = self.image.attr(record, 0x90, "$I30")
+        header = attr + fixtures.u16(record, attr + 20) + 16
+        offset = header + fixtures.u32(record, header)
+        end = header + fixtures.u32(record, header + 4)
+        entries = []
+        while offset < end:
+            length = fixtures.u16(record, offset + 8)
+            if record[offset + 12] & 2:
+                break
+            key = offset + 16
+            name = bytes(record[key + 66:key + 66 + 2 * record[key + 64]])
+            entries.append((offset, length, name.decode("utf-16le")))
+            offset += length
+        return entries
+
+    def listing(self, path):
+        run = fixtures.command("ntfsls", "-a", "-p", path, self.path)
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        return sorted(name for name in run.stdout.decode().split()
+                      if name not in (".", ".."))
+
+    def test_duplicate_index_entry_is_deleted(self):
+        for damage in ("copy", "rename"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                number = int(self.fixture_operation("--mkdir", self.path, 5, "dups"))
+                self.fixture_operation("--files", self.path, number, "f", 3)
+                record = self.image.record(number)
+                (first, length, _), (second, _, _), _ = self.root_entries(record)
+                if damage == "copy":
+                    record[second:second + length] = record[first:first + length]
+                else:
+                    record[second + 16 + 66:second + 16 + 74] = "f000".encode("utf-16le")
+                self.image.write_record(number, record)
+                self.assertIn("two entries with the same key", self.result(4, "-n"))
+                output = self.result(1)
+                self.assertNotIn("Initialize all index structure", output)
+                self.result(0, "-n")
+                self.assertEqual(self.listing("/dups"), ["f000", "f001", "f002"])
+
     def filename_parents(self, number):
         record = self.image.record(number)
         parents = []

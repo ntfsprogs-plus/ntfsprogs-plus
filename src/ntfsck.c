@@ -253,6 +253,7 @@ static ntfschar badclus_name[] = {
 enum ntfsck_deferred_index_type {
 	NTFSCK_DEFER_INDEX_BITMAP,
 	NTFSCK_DEFER_CORRUPT_ENTRY,
+	NTFSCK_DEFER_DUPLICATE_ENTRY,
 };
 
 struct ntfsck_deferred_index {
@@ -3788,16 +3789,16 @@ void ntfsck_debug_print_fn_attr(ntfs_attr_search_ctx *actx,
  * @ie : index entry of file (parent's index)
  * @ictx : index context for lookup, not for ni. It's context of ni's parent
  */
-static int ntfsck_defer_index_repair(enum ntfsck_deferred_index_type type,
-		u64 parent_mft_no, le64 indexed_file, const void *data,
-		u32 data_len, u64 allocated_size, u64 data_size,
-		BOOL parent_seqno_mismatch)
+static struct ntfsck_deferred_index *ntfsck_new_index_repair(
+		enum ntfsck_deferred_index_type type, u64 parent_mft_no,
+		le64 indexed_file, const void *data, u32 data_len,
+		u64 allocated_size, u64 data_size, BOOL parent_seqno_mismatch)
 {
 	struct ntfsck_deferred_index *repair;
 
 	repair = ntfs_malloc(sizeof(*repair) + data_len);
 	if (!repair)
-		return STATUS_ERROR;
+		return NULL;
 	repair->type = type;
 	repair->parent_seqno_mismatch = parent_seqno_mismatch;
 	repair->parent_mft_no = parent_mft_no;
@@ -3807,8 +3808,42 @@ static int ntfsck_defer_index_repair(enum ntfsck_deferred_index_type type,
 	repair->data_len = data_len;
 	if (data_len)
 		memcpy(repair->data, data, data_len);
+	return repair;
+}
+
+static int ntfsck_defer_index_repair(enum ntfsck_deferred_index_type type,
+		u64 parent_mft_no, le64 indexed_file, const void *data,
+		u32 data_len, u64 allocated_size, u64 data_size,
+		BOOL parent_seqno_mismatch)
+{
+	struct ntfsck_deferred_index *repair;
+
+	repair = ntfsck_new_index_repair(type, parent_mft_no, indexed_file,
+			data, data_len, allocated_size, data_size,
+			parent_seqno_mismatch);
+	if (!repair)
+		return STATUS_ERROR;
 	ntfs_list_add_tail(&repair->list, &ntfsck_deferred_index_repairs);
 	return STATUS_OK;
+}
+
+static BOOL ntfsck_duplicate_entry_queued(u64 parent_mft_no,
+		le64 indexed_file, const void *data, u32 data_len)
+{
+	struct ntfs_list_head *pos;
+
+	ntfs_list_for_each(pos, &ntfsck_deferred_index_repairs) {
+		struct ntfsck_deferred_index *repair;
+
+		repair = ntfs_list_entry(pos, struct ntfsck_deferred_index, list);
+		if (repair->type == NTFSCK_DEFER_DUPLICATE_ENTRY &&
+				repair->parent_mft_no == parent_mft_no &&
+				repair->indexed_file == indexed_file &&
+				repair->data_len == data_len &&
+				!memcmp(repair->data, data, data_len))
+			return TRUE;
+	}
+	return FALSE;
 }
 
 static int ntfsck_defer_reparse_repair(ntfs_inode *ni, le32 reparse_tag)
@@ -7796,8 +7831,6 @@ static int ntfsck_check_index(ntfs_volume *vol, INDEX_ENTRY *ie,
 	} else {
 		corrupt_index_unopenable_inodes++;
 remove_index:
-		fsck_err_found();
-		corrupt_index_entries++;
 		/*
 		 * The key is copied so the entry can be found again and removed
 		 * later, and that lookup collates the file name inside it.
@@ -7817,6 +7850,11 @@ remove_index:
 				ie_fn->file_name_length * sizeof(ntfschar) >
 				key_len)
 			key_len = 0;
+		if (key_len && ntfsck_duplicate_entry_queued(ictx->ni->mft_no,
+					ie->indexed_file, ie_fn, key_len))
+			return STATUS_OK;
+		fsck_err_found();
+		corrupt_index_entries++;
 		if (ntfsck_defer_index_repair(NTFSCK_DEFER_CORRUPT_ENTRY,
 				ictx->ni->mft_no, ie->indexed_file, ie_fn,
 				key_len, 0, 0, key_len &&
@@ -7995,6 +8033,8 @@ struct ntfsck_order_walk {
 	u8 *visited;	/* index blocks already descended into */
 	u64 max_ib_bits;
 	int depth;
+	BOOL collect_dups;
+	struct ntfs_list_head dups;
 };
 
 static int ntfsck_check_subtree_order(struct ntfsck_order_walk *ow, VCN vcn);
@@ -8054,8 +8094,18 @@ static int ntfsck_check_entries_order(struct ntfsck_order_walk *ow,
 
 			if (cmp > 0)
 				return STATUS_ERROR;
-			if (!cmp)
+			if (!cmp && !ow->collect_dups)
 				return NTFSCK_ORDER_DUPLICATE;
+			if (!cmp) {
+				struct ntfsck_deferred_index *dup;
+
+				dup = ntfsck_new_index_repair(
+						NTFSCK_DEFER_DUPLICATE_ENTRY,
+						ictx->ni->mft_no, ie->indexed_file,
+						&ie->key, key_len, 0, 0, FALSE);
+				if (dup)
+					ntfs_list_add_tail(&dup->list, &ow->dups);
+			}
 		}
 
 		memcpy(ow->prev_key, &ie->key, key_len);
@@ -8110,6 +8160,31 @@ out:
 	return ret;
 }
 
+static void ntfsck_queue_duplicate_entries(ntfs_inode *ni,
+		struct ntfs_list_head *dups, BOOL queue)
+{
+	problem_context_t pctx = {0, };
+
+	ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, ni->mrec, NULL, NULL);
+	while (!ntfs_list_empty(dups)) {
+		struct ntfsck_deferred_index *dup;
+
+		dup = ntfs_list_entry(dups->next, struct ntfsck_deferred_index,
+				list);
+		ntfs_list_del(&dup->list);
+		if (queue) {
+			fsck_err_found();
+			if (ntfs_fix_problem(ni->vol, PR_IDX_ENTRY_DUPLICATE,
+						&pctx)) {
+				ntfs_list_add_tail(&dup->list,
+						&ntfsck_deferred_index_repairs);
+				continue;
+			}
+		}
+		free(dup);
+	}
+}
+
 static void ntfsck_validate_index_blocks(ntfs_volume *vol,
 		ntfs_index_context *ictx)
 {
@@ -8136,6 +8211,8 @@ static void ntfsck_validate_index_blocks(ntfs_volume *vol,
 	INDEX_ENTRY *prev_ie = NULL;
 	COLLATE collate;
 	problem_context_t pctx = {0, };
+	BOOL is_i30 = ictx->name_len == 4 &&
+			!memcmp(ictx->name, NTFS_INDEX_I30, 4 * sizeof(ntfschar));
 
 	/* NULL for a collation rule without a comparator (e.g. SID). */
 	collate = ntfs_get_collate_function(ir->collation_rule);
@@ -8326,7 +8403,7 @@ bad_root_subnode:
 			 * Not repairable in place - rebuilding re-inserts
 			 * one entry per key.
 			 */
-			if (!cmp) {
+			if (!cmp && !is_i30) {
 				ntfs_log_error("Index of inode(%"PRIu64") has "
 						"duplicate keys\n", ni->mft_no);
 				goto initialize_index;
@@ -8356,7 +8433,7 @@ bad_root_subnode:
 
 	/* Root-only index: no blocks to check. */
 	if (!ictx->ia_na)
-		goto out;
+		goto check_order;
 
 	ia_buf = ntfs_malloc(ictx->block_size);
 	if (!ia_buf) {
@@ -8490,7 +8567,7 @@ bad_root_subnode:
 							ni->mft_no);
 					goto initialize_index;
 				}
-				if (!cmp) {
+				if (!cmp && !is_i30) {
 					ntfs_log_error("Index of inode(%"PRIu64
 							") has duplicate "
 							"keys\n", ni->mft_no);
@@ -8517,14 +8594,17 @@ bad_root_subnode:
 	 * in-order traversal from the root, where any cross-node misplacement shows
 	 * up as an inversion.
 	 */
+check_order:
 	if (collate) {
 		struct ntfsck_order_walk ow = {
 			.ictx = ictx,
 			.collate = collate,
 			.max_ib_bits = max_ib_bits,
+			.collect_dups = is_i30,
 		};
 		int order_ret = STATUS_OK;
 
+		NTFS_INIT_LIST_HEAD(&ow.dups);
 		ow.visited = ntfs_calloc(bmp_len ? bmp_len : 1);
 		/* Large enough for any key: key_length is 16 bits. */
 		ow.prev_key = ntfs_malloc(1 << 16);
@@ -8533,6 +8613,7 @@ bad_root_subnode:
 					ir_buf + ir_entries_len);
 		free(ow.visited);
 		free(ow.prev_key);
+		ntfsck_queue_duplicate_entries(ni, &ow.dups, !order_ret);
 		if (order_ret) {
 			if (order_ret == NTFSCK_ORDER_DUPLICATE)
 				ntfs_log_error("Index of inode(%"PRIu64") has "
@@ -8574,8 +8655,7 @@ out:
 
 initialize_index:
 
-	if (ictx->name_len == 4 &&
-			!memcmp(ictx->name, NTFS_INDEX_I30, 4 * sizeof(ntfschar)))
+	if (is_i30)
 		init_problem = PR_DIR_IDX_INITIALIZE;
 
 	ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, ni->mrec, NULL, NULL);
@@ -13192,6 +13272,66 @@ static void ntfsck_scan_mft_records(ntfs_volume *vol)
  */
 #define NTFSCK_MAX_REPAIR_ROUNDS	8
 
+static void ntfsck_queue_orphan(u64 mft_no)
+{
+	struct orphan_mft *of;
+
+	if (ntfsck_get_oc_list_entry(&oc_list_head, mft_no))
+		return;
+	of = ntfs_calloc(sizeof(*of));
+	if (!of)
+		return;
+	of->mft_no = mft_no;
+	ntfs_list_add_tail(&of->oc_list, &oc_list_head);
+	orphan_cnt++;
+}
+
+static int ntfsck_remove_duplicate_entry(ntfs_volume *vol,
+		struct ntfsck_deferred_index *repair)
+{
+	ntfs_inode *parent_ni;
+	ntfs_index_context *ictx;
+	INDEX_ENTRY *ie;
+	BOOL linked = FALSE;
+	int ret = STATUS_ERROR;
+
+	parent_ni = ntfsck_open_inode(vol, repair->parent_mft_no);
+	if (!parent_ni)
+		return STATUS_ERROR;
+	if (ntfs_inode_attach_all_extents(parent_ni))
+		goto close;
+	ictx = ntfs_index_ctx_get(parent_ni, NTFS_INDEX_I30, 4);
+	if (!ictx)
+		goto close;
+	if (ntfs_index_lookup(repair->data, repair->data_len, ictx))
+		goto put;
+	ie = ictx->entry;
+	if (ie->indexed_file != repair->indexed_file) {
+		ie = ntfs_index_next(ie, ictx);
+		if (!ie || ie->indexed_file != repair->indexed_file ||
+				ictx->collate(vol, repair->data, repair->data_len,
+					&ie->key, le16_to_cpu(ie->key_length)))
+			goto put;
+		ictx->entry = ie;
+	}
+	if (ntfs_index_rm(ictx))
+		goto put;
+	ntfs_inode_mark_dirty(parent_ni);
+	ntfs_index_entry_mark_dirty(ictx);
+	ret = STATUS_OK;
+
+	ntfs_index_ctx_reinit(ictx);
+	linked = !ntfs_index_lookup(repair->data, repair->data_len, ictx) &&
+			ictx->entry->indexed_file == repair->indexed_file;
+put:
+	ntfs_index_ctx_put(ictx);
+close:
+	ntfsck_close_inode(parent_ni);
+	if (!ret && !linked)
+		ntfsck_queue_orphan(MREF_LE(repair->indexed_file));
+	return ret;
+}
+
 static void ntfsck_apply_deferred_index_repairs(ntfs_volume *vol,
 		BOOL corrupt_only)
 {
@@ -13237,6 +13377,17 @@ static void ntfsck_apply_deferred_index_repairs(ntfs_volume *vol,
 		BOOL fixed = FALSE;
 
 		repair = ntfs_list_entry(pos, struct ntfsck_deferred_index, list);
+		if (repair->type == NTFSCK_DEFER_DUPLICATE_ENTRY) {
+			if (!corrupt_only)
+				continue;
+			if (!ntfsck_remove_duplicate_entry(vol, repair))
+				fsck_err_fixed();
+			else
+				ntfs_log_error("Failed to remove a duplicate index "
+						"entry of inode(%"PRIu64")\n",
+						repair->parent_mft_no);
+			continue;
+		}
 		if (corrupt_only !=
 				(repair->type == NTFSCK_DEFER_CORRUPT_ENTRY))
 			continue;

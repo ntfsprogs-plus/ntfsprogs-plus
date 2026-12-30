@@ -397,6 +397,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_ATTRDEF_LENGTH_INVALID,
 		"$AttrDef length is not a multiple of the entry size. Rebuild the default table",
 	},
+	{ PR_IDX_ENTRY_DUPLICATE,
+		"Inode(@In): $I30 index has two entries with the same key. Delete the second one",
+	},
 	{ 0, },
 };
 

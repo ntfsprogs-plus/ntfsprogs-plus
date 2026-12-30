@@ -12512,7 +12512,8 @@ static BOOL ntfsck_upcase_plausible(const ntfschar *t, u32 len)
 		} else if (i < 0x80) {
 			if (u != i)
 				return FALSE;
-		} else if (u != i && (u >= len || le16_to_cpu(t[u]) != u)) {
+		} else if (u != i && (!u || u == 0xffff || u >= len ||
+					le16_to_cpu(t[u]) != u)) {
 			return FALSE;
 		}
 	}

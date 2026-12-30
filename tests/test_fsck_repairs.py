@@ -1465,6 +1465,18 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(Image(self.image).stream(10), self.upcase_table())
         self.check_only(0)
 
+    def test_filled_upcase_block_is_rewritten(self):
+        for fill in (b"\x00\x00", b"\xff\xff"):
+            with self.subTest(fill=fill.hex()):
+                shutil.copyfile(self.pristine, self.image)
+                table = bytearray(self.upcase_table())
+                table[0x5000 * 2:0x6000 * 2] = fill * 0x1000
+                self.write_upcase(table)
+                self.check_only(4)
+                self.check_result(command("ntfsck", "-a", self.image), 1)
+                self.assertEqual(Image(self.image).stream(10), self.upcase_table())
+                self.check_only(0)
+
     def test_plausible_upcase_variant_is_kept(self):
         table = bytearray(self.upcase_table())
         struct.pack_into("<H", table, 0x101 * 2, 0x101)

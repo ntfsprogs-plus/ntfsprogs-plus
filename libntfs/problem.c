@@ -438,6 +438,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_SECURE_SDS_OFFSET_DROP,
 		"Inode(@In): $Secure $SDS entry stores a wrong offset and has no valid copy. Remove its $SII and $SDH entries",
 	},
+	{ PR_SECURE_SDS_MISSING,
+		"Inode(@In): $Secure $SDS stream is missing. Recreate it with the default security descriptors",
+	},
 	{ 0, },
 };
 

@@ -149,6 +149,7 @@ typedef enum {
 	PR_SECURE_SII_REBUILD,
 	PR_SECURE_SDS_HEADER_RESTORE,
 	PR_SECURE_SDS_OFFSET_DROP,
+	PR_SECURE_SDS_MISSING,
 } problem_code_t;
 
 typedef struct problem_context {

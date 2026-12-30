@@ -188,6 +188,76 @@ static int fixture_objid(char **argv)
 	return ret ? 1 : 0;
 }
 
+static int fixture_usnjrnl(char **argv)
+{
+	ntfs_volume *vol = ntfs_mount(argv[2], 0);
+	ntfschar *name = NULL;
+	ntfschar J[2] = { const_cpu_to_le16('$'), const_cpu_to_le16('J') };
+	ntfschar MAX[4] = { const_cpu_to_le16('$'), const_cpu_to_le16('M'),
+		const_cpu_to_le16('a'), const_cpu_to_le16('x') };
+	ntfs_inode *dir = NULL, *ni = NULL;
+	ntfs_attr *na = NULL;
+	u8 max[32], page[8192];
+	int length, i, ret = -1;
+
+	if (!vol)
+		return 2;
+	length = ntfs_mbstoucs("$UsnJrnl", &name);
+	dir = ntfs_inode_open(vol, FILE_Extend);
+	if (length < 0 || !dir)
+		goto out;
+	ni = ntfs_create(dir, const_cpu_to_le32(0), name, length, S_IFREG);
+	if (!ni)
+		goto out;
+	ni->flags |= FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM;
+	memset(max, 0, sizeof(max));
+	*(le64 *)max = cpu_to_le64(1 << 20);
+	*(le64 *)(max + 8) = cpu_to_le64(1 << 16);
+	if (ntfs_attr_add(ni, AT_DATA, MAX, 4, max, sizeof(max)))
+		goto out;
+	if (ntfs_attr_add(ni, AT_DATA, J, 2, NULL, 0))
+		goto out;
+	na = ntfs_attr_open(ni, AT_DATA, J, 2);
+	if (!na || ntfs_attr_force_non_resident(na))
+		goto out;
+	memset(page, 0, sizeof(page));
+	for (i = 0; i < 3; i++) {
+		u8 *rec = page + i * 0x50 + (i == 2 ? 4096 - 0xa0 : 0);
+		s64 usn = rec - page;
+
+		*(le32 *)rec = cpu_to_le32(0x50);
+		*(le16 *)(rec + 4) = cpu_to_le16(2);
+		*(le64 *)(rec + 8) = cpu_to_le64(MK_MREF(5, 5));
+		*(le64 *)(rec + 0x10) = cpu_to_le64(MK_MREF(5, 5));
+		*(sle64 *)(rec + 0x18) = cpu_to_sle64(usn);
+		*(le16 *)(rec + 0x38) = cpu_to_le16(8);
+		*(le16 *)(rec + 0x3a) = cpu_to_le16(0x3c);
+		memcpy(rec + 0x3c, "n\0a\0m\0e\0", 8);
+	}
+	*(le32 *)(page + 4096) = cpu_to_le32(0x50);
+	*(le16 *)(page + 4096 + 4) = cpu_to_le16(2);
+	*(sle64 *)(page + 4096 + 0x18) = cpu_to_sle64(4096);
+	*(le16 *)(page + 4096 + 0x38) = cpu_to_le16(8);
+	*(le16 *)(page + 4096 + 0x3a) = cpu_to_le16(0x3c);
+	memcpy(page + 4096 + 0x3c, "n\0a\0m\0e\0", 8);
+	if (ntfs_attr_pwrite(na, 0, sizeof(page), page) != sizeof(page))
+		goto out;
+	printf("%"PRIu64"\n", ni->mft_no);
+	ret = 0;
+out:
+	if (na)
+		ntfs_attr_close(na);
+	free(name);
+	if (ni && ntfs_inode_close(ni))
+		ret = -1;
+	if (dir && ntfs_inode_close(dir))
+		ret = -1;
+	errno = 0;
+	if (ntfs_umount(vol, FALSE))
+		ret = -1;
+	return ret ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct ntfs_device *dev;
@@ -202,6 +272,8 @@ int main(int argc, char **argv)
 		return fixture_extent(argv);
 	if (argc == 5 && !strcmp(argv[1], "--objid"))
 		return fixture_objid(argv);
+	if (argc == 3 && !strcmp(argv[1], "--usnjrnl"))
+		return fixture_usnjrnl(argv);
 	if (argc != 2)
 		return 2;
 	ntfs_log_set_handler(ntfs_log_handler_outerr);

@@ -1808,6 +1808,33 @@ class JournalTests(unittest.TestCase):
                 else:
                     self.assertIsNone(self.object_id(b))
 
+    def test_usn_journal_records_are_validated(self):
+        for damage in ("usn", "length", "tail"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                number = int(self.fixture_operation("--usnjrnl", self.path))
+                record = self.image.record(number)
+                runs = self.image.runs(record, self.image.attr(record, 0x80, "$J"))
+                self.result(0, "-n")
+                page = bytearray(self.image.read_stream(runs, 0, 4096))
+                if damage == "usn":
+                    struct.pack_into("<q", page, 0x50 + 0x18, 0x1234)
+                    bad = 0x50
+                elif damage == "length":
+                    struct.pack_into("<I", page, 0x50, 0x54)
+                    bad = 0x50
+                else:
+                    page[0xa0 + 8] = 1
+                    bad = 0xa0 + 8
+                self.image.write_stream(runs, 0, bytes(page))
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                repaired = self.image.read_stream(runs, 0, 8192)
+                self.assertEqual(repaired[:bad], page[:bad])
+                self.assertEqual(repaired[bad:4096], bytes(4096 - bad))
+                self.assertEqual(fixtures.u64(repaired, 4096 + 0x18), 4096)
+
     def test_data_extent_preserves_mft_directory_flag(self):
         source = self.directory / "extent-data.bin"
         source.write_bytes(b"extent data")

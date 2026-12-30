@@ -6323,6 +6323,143 @@ static void ntfsck_check_usn(ntfs_inode *ni)
 	fsck_err_fixed();
 }
 
+#define NTFSCK_USN_PAGE		4096
+#define NTFSCK_USN_CHUNK	(16 * NTFSCK_USN_PAGE)
+
+static s32 ntfsck_usn_page_bad_offset(const u8 *page, u32 len, s64 pos)
+{
+	u32 off = 0, rlen, min, name_off, name_len;
+	u16 major;
+	s64 usn;
+
+	while (off + 8 <= len) {
+		const u8 *rec = page + off;
+
+		rlen = le32_to_cpup((const le32 *)rec);
+		if (!rlen) {
+			for (; off < len; off++)
+				if (page[off])
+					return off;
+			return -1;
+		}
+		if ((rlen & 7) || rlen > len - off)
+			return off;
+		major = le16_to_cpup((const le16 *)(rec + 4));
+		switch (major) {
+		case 2:
+			min = 0x3c;
+			break;
+		case 3:
+			min = 0x4c;
+			break;
+		case 4:
+			min = 0x40;
+			break;
+		default:
+			return off;
+		}
+		if (rlen < min)
+			return off;
+		usn = sle64_to_cpup((const sle64 *)(rec +
+					(major == 2 ? 0x18 : 0x28)));
+		if (usn != pos + off)
+			return off;
+		if (major != 4) {
+			name_len = le16_to_cpup((const le16 *)(rec + min - 4));
+			name_off = le16_to_cpup((const le16 *)(rec + min - 2));
+			if ((name_len & 1) || name_off < min ||
+					name_off + name_len > rlen)
+				return off;
+		}
+		off += rlen;
+	}
+	for (; off < len; off++)
+		if (page[off])
+			return off;
+	return -1;
+}
+
+static runlist_element *ntfsck_usn_find_run(runlist_element *rl, VCN vcn)
+{
+	for (; rl && rl->length; rl++)
+		if (vcn >= rl->vcn && vcn < rl->vcn + rl->length)
+			return rl;
+	return NULL;
+}
+
+static void ntfsck_check_usnjrnl(ntfs_volume *vol)
+{
+	ntfschar J[2] = { const_cpu_to_le16('$'), const_cpu_to_le16('J') };
+	problem_context_t pctx = {0, };
+	runlist_element *rl;
+	ntfs_inode *ni;
+	ntfs_attr *na = NULL;
+	u8 *buf = NULL;
+	BOOL decided = FALSE, approved = FALSE;
+	s64 pos, end;
+
+	if (vol->major_ver < 3)
+		return;
+	ni = ntfs_pathname_to_inode(vol, NULL, "$Extend/$UsnJrnl");
+	if (!ni)
+		return;
+	na = ntfs_attr_open(ni, AT_DATA, J, 2);
+	if (!na || !NAttrNonResident(na) || ntfs_attr_map_whole_runlist(na))
+		goto out;
+	buf = ntfs_malloc(NTFSCK_USN_CHUNK);
+	if (!buf)
+		goto out;
+
+	pctx.inum = ni->mft_no;
+	end = na->initialized_size;
+	for (pos = 0; pos < end; ) {
+		s64 chunk, page;
+
+		rl = ntfsck_usn_find_run(na->rl, pos >> vol->cluster_size_bits);
+		if (rl && rl->lcn == LCN_HOLE) {
+			s64 next = ((rl->vcn + rl->length) <<
+					vol->cluster_size_bits) &
+				~(s64)(NTFSCK_USN_PAGE - 1);
+
+			if (next > pos) {
+				pos = next;
+				continue;
+			}
+		}
+		chunk = min(end - pos, (s64)NTFSCK_USN_CHUNK);
+		if (ntfs_attr_pread(na, pos, chunk, buf) != chunk)
+			break;
+		for (page = 0; page < chunk; page += NTFSCK_USN_PAGE) {
+			u32 len = min(chunk - page, (s64)NTFSCK_USN_PAGE);
+			s32 bad;
+
+			bad = ntfsck_usn_page_bad_offset(buf + page, len,
+					pos + page);
+			if (bad < 0)
+				continue;
+			pctx.dsize = pos + page + bad;
+			fsck_err_found();
+			if (!decided) {
+				approved = ntfs_fix_problem(vol,
+						PR_USNJRNL_RECORD_CORRUPTED, &pctx);
+				decided = TRUE;
+			}
+			if (!approved)
+				continue;
+			memset(buf + page + bad, 0, len - bad);
+			if (ntfs_attr_pwrite(na, pos + page + bad, len - bad,
+						buf + page + bad) == len - bad)
+				fsck_err_fixed();
+		}
+		pos += chunk;
+	}
+out:
+	free(buf);
+	if (na)
+		ntfs_attr_close(na);
+	ntfs_inode_close(ni);
+}
+
 /*
  * Reverse sweep of the $Extend/$Reparse index. ntfsck_check_reparse()
  * restores the entry of every valid reparse point, but nothing removed
@@ -13102,6 +13239,7 @@ static int ntfsck_run_repair_passes(ntfs_volume *vol, BOOL *orphan_changed)
 	ntfsck_ask_reparse_index_repairs(vol);
 	ntfsck_apply_deferred_reparse_repairs(vol);
 	ntfsck_check_object_id_index(vol);
+	ntfsck_check_usnjrnl(vol);
 
 out:
 	if (badclus.ni) {

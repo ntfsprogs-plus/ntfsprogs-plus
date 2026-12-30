@@ -2323,6 +2323,22 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(self.record_names(number), [(dirs["a"], "kept.txt", 0)])
         self.assertEqual(fixtures.u16(self.image.record(number), 18), 1)
 
+    def test_control_character_in_only_name_is_replaced(self):
+        number, dirs = self.names_fixture([("d", "bad\x01name.txt", 0)])
+        self.assertIn("contains control characters", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(self.record_names(number), [(dirs["d"], "bad_name.txt", 0)])
+        self.assertEqual(self.index_names(dirs["d"], number), [(dirs["d"], "bad_name.txt", 0)])
+
+    def test_control_character_in_extra_name_is_removed(self):
+        number, dirs = self.names_fixture([("d", "kept.txt", 0), ("d", "bad\x1fname.txt", 0)])
+        self.assertIn("contains control characters", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(self.record_names(number), [(dirs["d"], "kept.txt", 0)])
+        self.assertEqual(fixtures.u16(self.image.record(number), 18), 1)
+
     def test_identical_dos_and_win32_names_are_merged(self):
         self.assert_names_repaired([("d", "SAME.TXT", 1), ("d", "SAME.TXU", 2, "SAME.TXT")],
                                    [("d", "SAME.TXT", 3)], "are identical")

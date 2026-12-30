@@ -116,6 +116,7 @@ typedef enum {
 	PR_BOOT_FILE_CLUSTER_ZERO_MISSING,
 	PR_ATTRLIST_ENTRY_SEQNO_MISMATCH,
 	PR_ATTRLIST_ENTRY_EXTENT_INVALID,
+	PR_ATTR_TYPE_UNKNOWN,
 } problem_code_t;
 
 typedef struct problem_context {

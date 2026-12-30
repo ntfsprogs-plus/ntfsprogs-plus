@@ -332,6 +332,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_ATTRLIST_ENTRY_EXTENT_INVALID,
 		"Inode(@In): $ATTRIBUTE_LIST entry names an extent record that does not belong to this file. Delete the entry",
 	},
+	{ PR_ATTR_TYPE_UNKNOWN,
+		"Inode(@In:@At): attribute type is not defined in $AttrDef. Delete it",
+	},
 	{ 0, },
 };
 

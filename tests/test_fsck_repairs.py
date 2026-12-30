@@ -364,6 +364,19 @@ class RepairTests(unittest.TestCase):
                 self.assertEqual(repaired.read(0, 8192), boot)
                 self.check_only(0)
 
+    def test_unknown_attribute_type_is_deleted(self):
+        fixture, number = self.add_file("unknown.bin", b"resident payload")
+        record = fixture.record(number)
+        offset = fixture.attr(record)
+        struct.pack_into("<I", record, offset, 0x1100)
+        fixture.write_record(number, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        repaired = Image(self.image)
+        record = repaired.record(number)
+        self.assertNotIn(0x1100, [typ for _, typ, _ in repaired.attrs(record)])
+        self.check_only(0)
+
     def test_primary_boot_jump_is_recovered_from_backup(self):
         fixture = Image(self.image)
         fixture.write(0, bytes(3))

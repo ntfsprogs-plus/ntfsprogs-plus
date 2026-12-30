@@ -158,6 +158,8 @@ typedef enum {
 	PR_QUOTA_DEFAULTS_MISSING,
 	PR_QUOTA_OWNER_STALE,
 	PR_QUOTA_OWNER_MISSING,
+	PR_MFT_ATTR_BADLY_LINKED,
+	PR_ATTR_NONRES_HEADER_CORRUPTED,
 } problem_code_t;
 
 typedef struct problem_context {

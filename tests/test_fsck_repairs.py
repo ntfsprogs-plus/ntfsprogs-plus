@@ -397,6 +397,45 @@ class RepairTests(unittest.TestCase):
         self.assertNotIn(0x1100, [typ for _, typ, _ in repaired.attrs(record)])
         self.check_only(0)
 
+    def test_badly_linked_attribute_is_truncated(self):
+        for length in (0, 0x1004, 0x10000):
+            with self.subTest(length=length):
+                shutil.copyfile(self.pristine, self.image)
+                fixture, number = self.add_file("linked.bin", b"resident")
+                record = fixture.record(number)
+                struct.pack_into("<I", record, fixture.attr(record) + 4, length)
+                fixture.write_record(number, record)
+                self.check_only(4)
+                self.check_result(command("ntfsck", "-a", self.image), 1)
+                repaired = Image(self.image)
+                record = repaired.record(number)
+                types = [typ for _, typ, _ in repaired.attrs(record)]
+                self.assertEqual(types, [0x10, 0x30, 0x50, 0x80])
+                self.assertEqual(u32(record, repaired.attr(record) + 16), 0)
+                result = command("ntfscat", self.image, "/linked.bin")
+                self.check_result(result, 0)
+                self.assertEqual(result.stdout, b"")
+                self.check_only(0)
+
+    def test_corrupt_nonresident_header_is_deleted(self):
+        for field, value in ((8, b"\x02"), (32, b"\x44\x00")):
+            with self.subTest(field=field):
+                shutil.copyfile(self.pristine, self.image)
+                fixture, number = self.add_file("header.bin", b"x" * 20000)
+                record = fixture.record(number)
+                offset = fixture.attr(record) + field
+                record[offset:offset + len(value)] = value
+                fixture.write_record(number, record)
+                self.check_only(4)
+                self.check_result(command("ntfsck", "-a", self.image), 1)
+                repaired = Image(self.image)
+                record = repaired.record(number)
+                self.assertEqual(record[repaired.attr(record) + 8], 0)
+                result = command("ntfscat", self.image, "/header.bin")
+                self.check_result(result, 0)
+                self.assertEqual(result.stdout, b"")
+                self.check_only(0)
+
     def test_missing_directory_index_bitmap_is_recreated(self):
         fixture, _ = self.add_file("kept.bin", b"kept")
         record = fixture.record(5)

@@ -861,6 +861,10 @@ class RepairTests(unittest.TestCase):
                 else:
                     self.check_result(command("ntfsck", "-a", self.image), 1)
                     self.check_only(0)
+                    repaired = Image(self.image)
+                    for number in range(12, 16):
+                        self.assertNotIn(0x30, [typ for _, typ, _ in
+                                                Image.attrs(repaired.record(number))])
 
     def test_unreadable_bootstrap_requires_force(self):
         fixture = Image(self.image)

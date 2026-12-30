@@ -13840,6 +13840,10 @@ static int ntfsck_check_system_files(ntfs_volume *vol)
 						"to the index rebuild pass\n");
 				ntfs_attr_put_search_ctx(sys_ctx);
 				ntfsck_close_inode(sys_ni);
+				for (mft_num = FILE_reserved12;
+						mft_num < FILE_first_user; mft_num++)
+					if (utils_mftrec_in_use(vol, mft_num) > 0)
+						ntfs_fsck_mftbmp_set(vol, mft_num);
 				ret = STATUS_OK;
 				goto put_index_ctx;
 			}

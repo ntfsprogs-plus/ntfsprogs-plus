@@ -514,6 +514,9 @@ static struct ntfs_problem problem_table[] = {
 		"$MFT/$BITMAP has bits set past the last MFT record. Clear them",
 		PR_PREEN_NOMSG,
 	},
+	{ PR_LOGFILE_TOO_SMALL,
+		"$LogFile is smaller than Windows requires. Adjust its size",
+	},
 	{ 0, },
 };
 

@@ -10697,6 +10697,8 @@ out:
  * Verify the reverse half of the NTFS namespace invariant. The ordinary
  * directory walk proves INDEX_ENTRY -> MFT/$FILE_NAME.
  */
+static void ntfsck_fn_drop_identical_names(ntfs_inode *ni);
+
 static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 {
 	s64 nr_mft_records;
@@ -10723,6 +10725,7 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 			ntfsck_close_inode(ni);
 			continue;
 		}
+		ntfsck_fn_drop_identical_names(ni);
 
 		ctx = ntfs_attr_get_search_ctx(ni, NULL);
 		if (!ctx) {
@@ -10823,6 +10826,7 @@ enum {
 	FN_NS_MERGE_IDENTICAL,
 	FN_NS_DOS_TO_BOTH,
 	FN_NS_WIN32_TO_POSIX,
+	FN_NS_DROP_IDENTICAL,
 };
 
 static BOOL ntfsck_fn_same_parent(FILE_NAME_ATTR *a, FILE_NAME_ATTR *b)
@@ -10849,10 +10853,28 @@ static int ntfsck_fn_first_win32(FILE_NAME_ATTR **names, int n,
 	return -1;
 }
 
+static int ntfsck_fn_identical_name(FILE_NAME_ATTR **names, int n)
+{
+	int i, j;
+
+	for (j = 1; j < n; j++)
+		for (i = 0; i < j; i++)
+			if (ntfsck_fn_same_parent(names[i], names[j]) &&
+					names[i]->file_name_type ==
+					names[j]->file_name_type &&
+					ntfsck_fn_same_name(names[i], names[j]))
+				return j;
+	return -1;
+}
+
 static int ntfsck_fn_namespace_problem(FILE_NAME_ATTR **names, int n,
 		int *idx, int *partner)
 {
 	int i, k = -1, w;
+
+	*idx = ntfsck_fn_identical_name(names, n);
+	if (*idx >= 0)
+		return FN_NS_DROP_IDENTICAL;
 
 	for (i = 0; i < n && k < 0; i++)
 		if (names[i]->file_name_type == FILE_NAME_WIN32_AND_DOS)
@@ -11051,6 +11073,7 @@ static int ntfsck_fn_namespace_fix(ntfs_inode *ni, int action,
 	switch (action) {
 	case FN_NS_DROP_EXTRA:
 	case FN_NS_DROP_OTHER_PARENT:
+	case FN_NS_DROP_IDENTICAL:
 		ret = ntfsck_fn_drop(ni, fn);
 		break;
 	case FN_NS_MERGE_IDENTICAL:
@@ -11073,6 +11096,42 @@ out:
 	return ret;
 }
 
+static void ntfsck_fn_drop_identical_names(ntfs_inode *ni)
+{
+	int round;
+
+	for (round = 0; round < 8; round++) {
+		FILE_NAME_ATTR **names = NULL;
+		problem_context_t pctx = {0, };
+		BOOL fixed = FALSE;
+		int n, i, j;
+
+		n = ntfsck_fn_collect(ni, &names);
+		if (n < 0)
+			return;
+		j = ntfsck_fn_identical_name(names, n);
+		if (j >= 0) {
+			pctx.ni = ni;
+			pctx.filename = ntfs_attr_name_get(names[j]->file_name,
+					names[j]->file_name_length);
+			fsck_err_found();
+			if (ntfs_fix_problem(ni->vol, PR_FN_NAME_DUPLICATE, &pctx) &&
+					!ntfsck_fn_namespace_fix(ni,
+						FN_NS_DROP_IDENTICAL, names[j],
+						NULL)) {
+				fsck_err_fixed();
+				fixed = TRUE;
+			}
+			ntfs_attr_name_free(&pctx.filename);
+		}
+		for (i = 0; i < n; i++)
+			free(names[i]);
+		free(names);
+		if (!fixed)
+			return;
+	}
+}
+
 static void ntfsck_normalize_file_name_namespaces(ntfs_volume *vol)
 {
 	static const problem_code_t codes[] = {
@@ -11081,6 +11140,7 @@ static void ntfsck_normalize_file_name_namespaces(ntfs_volume *vol)
 		[FN_NS_MERGE_IDENTICAL] = PR_FN_DOS_WIN32_IDENTICAL,
 		[FN_NS_DOS_TO_BOTH] = PR_FN_WIN32_NAME_MISSING,
 		[FN_NS_WIN32_TO_POSIX] = PR_FN_DOS_NAME_MISSING,
+		[FN_NS_DROP_IDENTICAL] = PR_FN_NAME_DUPLICATE,
 	};
 	s64 nr_mft_records;
 	s64 mft_no;

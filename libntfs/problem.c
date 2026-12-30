@@ -498,6 +498,10 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_MFTMIRR_DATA_MISPLACED,
 		"$MFTMirr $DATA does not describe the mirror at cluster @Sd. Point it there",
 	},
+	{ PR_FN_NAME_DUPLICATE,
+		"Inode(@In): name(@IN) is stored twice. Remove the copy",
+		PR_PREEN_NOMSG,
+	},
 	{ 0, },
 };
 

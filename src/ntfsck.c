@@ -10647,8 +10647,49 @@ out:
 	ntfs_attr_close(na);
 }
 
+static BOOL ntfsck_upcase_plausible(const ntfschar *t, u32 len)
+{
+	u32 i, u;
+
+	for (i = 0; i < len; i++) {
+		u = le16_to_cpu(t[i]);
+		if (i >= 'a' && i <= 'z') {
+			if (u != i - 'a' + 'A')
+				return FALSE;
+		} else if (i < 0x80) {
+			if (u != i)
+				return FALSE;
+		} else if (u != i && (u >= len || le16_to_cpu(t[u]) != u)) {
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+static int ntfsck_drop_unnamed_data(ntfs_inode *ni)
+{
+	ntfs_attr_search_ctx *ctx;
+	int ret = 0;
+
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		return -1;
+	while (!ntfs_attr_lookup(AT_DATA, AT_UNNAMED, 0, CASE_SENSITIVE, 0,
+				NULL, 0, ctx)) {
+		if (ntfs_attr_record_rm(ctx)) {
+			ret = -1;
+			break;
+		}
+		ntfs_attr_reinit_search_ctx(ctx);
+	}
+	if (!ret && errno != ENOENT)
+		ret = -1;
+	ntfs_attr_put_search_ctx(ctx);
+	return ret;
+}
+
 /*
- * ntfsck_check_upcase - restore $UpCase to its canonical size.
+ * ntfsck_check_upcase - restore $UpCase to its canonical size and content.
  *
  * $UpCase/$DATA must hold the full 65536-character upcase table (131072
  * bytes). ntfs_device_mount() already regenerates a table whose ASCII range
@@ -10657,63 +10698,85 @@ out:
  * which silently breaks case-insensitive name comparisons. When the on-disk
  * size differs from the default, rewrite both the size and the contents from
  * the standard table (this mirrors ntfs_upcase_repair()).
- *
- * $UpCase is not one of the inodes the volume keeps open, and the pass-2
- * system-file loop skips inodes it does not already hold open, so this runs as
- * a one-shot over its own freshly opened inode rather than per-inode.
- * ntfs_device_mount() closes $UpCase after loading it, so opening it here
- * cannot create a duplicate in-core inode.
  */
 static void ntfsck_check_upcase(ntfs_volume *vol)
 {
 	ntfs_inode *ni;
-	ntfs_attr *na;
-	ntfschar *uc = NULL;
+	ntfs_attr *na = NULL;
+	ntfschar *uc = NULL, *disk = NULL;
 	u32 uc_len;
 	s64 uc_bytes;
+	problem_code_t code = 0;
 	problem_context_t pctx = {0, };
 
-	ni = ntfs_inode_open(vol, FILE_UpCase);
+	ni = ntfsck_open_inode(vol, FILE_UpCase);
 	if (!ni)
 		return;
 
-	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-	if (!na) {
-		ntfs_inode_close(ni);
-		return;
-	}
-
 	uc_len = ntfs_upcase_build_default(&uc);
-	if (!uc_len || !uc) {
-		free(uc);
-		ntfs_attr_close(na);
-		ntfs_inode_close(ni);
-		return;
-	}
+	if (!uc_len || !uc)
+		goto out;
 	uc_bytes = (s64)uc_len << 1;
 
-	if (na->data_size != uc_bytes) {
-		ntfs_init_problem_ctx(&pctx, ni, na, NULL, NULL, ni->mrec,
-				NULL, NULL);
-		fsck_err_found();
-		if (ntfs_fix_problem(vol, PR_UPCASE_CORRUPTED, &pctx)) {
-			if (!ntfs_attr_truncate(na, uc_bytes) &&
-					ntfs_attr_pwrite(na, 0, uc_bytes, uc) ==
-						uc_bytes) {
-				/* Adopt the fresh table for the rest of fsck. */
-				free(vol->upcase);
-				vol->upcase = uc;
-				vol->upcase_len = uc_len;
-				uc = NULL;
-				ntfs_inode_mark_dirty(ni);
-				fsck_err_fixed();
-			}
-		}
+	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+	if (na && na->name_len) {
+		ntfs_attr_close(na);
+		na = NULL;
+		errno = ENOENT;
 	}
+	if (!na) {
+		if (errno != ENOENT)
+			goto out;
+		code = PR_UPCASE_DATA_MISSING;
+	} else if (na->data_size != uc_bytes) {
+		code = PR_UPCASE_CORRUPTED;
+	} else {
+		disk = ntfs_malloc(uc_bytes);
+		if (!disk)
+			goto out;
+		if (ntfs_attr_pread(na, 0, uc_bytes, disk) != uc_bytes)
+			code = PR_UPCASE_UNREADABLE;
+		else if (memcmp(disk, uc, uc_bytes) &&
+				!ntfsck_upcase_plausible(disk, uc_len))
+			code = PR_UPCASE_CONTENT_CORRUPTED;
+	}
+	if (!code)
+		goto out;
 
+	ntfs_init_problem_ctx(&pctx, ni, na, NULL, NULL, ni->mrec, NULL, NULL);
+	fsck_err_found();
+	if (!ntfs_fix_problem(vol, code, &pctx))
+		goto out;
+	if (code == PR_UPCASE_UNREADABLE) {
+		if (ntfs_attr_rm(na) && ntfsck_drop_unnamed_data(ni))
+			goto out;
+		ntfs_attr_close(na);
+		na = NULL;
+	}
+	if (!na) {
+		if (ntfs_attr_add(ni, AT_DATA, AT_UNNAMED, 0, NULL, 0))
+			goto out;
+		na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+		if (!na)
+			goto out;
+	}
+	if (!ntfs_attr_truncate(na, uc_bytes) &&
+			ntfs_attr_pwrite(na, 0, uc_bytes, uc) == uc_bytes) {
+		/* Adopt the fresh table for the rest of fsck. */
+		free(vol->upcase);
+		vol->upcase = uc;
+		vol->upcase_len = uc_len;
+		uc = NULL;
+		ntfs_inode_mark_dirty(ni);
+		ntfsck_check_inode_non_resident(ni, 0);
+		fsck_err_fixed();
+	}
+out:
+	free(disk);
 	free(uc);
-	ntfs_attr_close(na);
-	ntfs_inode_close(ni);
+	if (na)
+		ntfs_attr_close(na);
+	ntfsck_close_inode(ni);
 }
 
 static BOOL ntfsck_boot_runs_overlap(runlist_element *rl, s64 boot_clusters)

@@ -2081,6 +2081,58 @@ static int ntfs_attrdef_repair(ntfs_volume *vol)
 			ntfs_attrdef_default, sizeof(ntfs_attrdef_default));
 }
 
+static int ntfs_upcase_load(ntfs_volume *vol, ntfs_inode *ni)
+{
+	ntfs_attr *na;
+	s64 l;
+	int ret = -1;
+
+	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+	if (na && na->name_len) {
+		ntfs_attr_close(na);
+		na = NULL;
+		errno = ENOENT;
+	}
+	if (!na) {
+		ntfs_log_perror("Failed to open $UpCase/$DATA");
+		return -1;
+	}
+	/*
+	 * Note: Normally, the upcase table has a length equal to 65536
+	 * 2-byte Unicode characters. Anyway we currently can only process
+	 * such characters.
+	 */
+	if ((na->data_size - 2) & ~0x1fffeULL) {
+		ntfs_log_error("Error: Upcase table is invalid (want size even "
+				"<= 131072).\n");
+		errno = EINVAL;
+		goto out;
+	}
+	if (vol->upcase_len != na->data_size >> 1) {
+		vol->upcase_len = na->data_size >> 1;
+		/* Throw away default table. */
+		free(vol->upcase);
+		vol->upcase = ntfs_malloc(na->data_size);
+		if (!vol->upcase) {
+			vol->upcase_len = 0;
+			goto out;
+		}
+	}
+	/* Read in the $DATA attribute value into the buffer. */
+	l = ntfs_attr_pread(na, 0, na->data_size, vol->upcase);
+	if (l != na->data_size) {
+		ntfs_log_error("Failed to read $UpCase, unexpected length "
+				"(%lld != %lld).\n", (long long)l,
+				(long long)na->data_size);
+		errno = EIO;
+		goto out;
+	}
+	ret = 0;
+out:
+	ntfs_attr_close(na);
+	return ret;
+}
+
 static BOOL ntfs_volume_version_valid(u8 major, u8 minor)
 {
 	return (major == 1 && minor == 2) || (major == 3 && minor <= 1);
@@ -2350,46 +2402,24 @@ skip_compare_mft:
 		ntfs_log_perror("Failed to open inode FILE_UpCase");
 		goto error_exit;
 	}
-	/* Get an ntfs attribute for $UpCase/$DATA. */
-	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-	if (!na) {
-		ntfs_log_perror("Failed to open ntfs attribute");
-		ntfs_inode_close(ni);
-		goto error_exit;
-	}
-	/*
-	 * Note: Normally, the upcase table has a length equal to 65536
-	 * 2-byte Unicode characters. Anyway we currently can only process
-	 * such characters.
-	 */
-	if ((na->data_size - 2) & ~0x1fffeULL) {
-		ntfs_log_error("Error: Upcase table is invalid (want size even "
-				"<= 131072).\n");
-		errno = EINVAL;
-		goto error_close;
-	}
-	if (vol->upcase_len != na->data_size >> 1) {
-		vol->upcase_len = na->data_size >> 1;
-		/* Throw away default table. */
-		free(vol->upcase);
-		vol->upcase = ntfs_malloc(na->data_size);
-		if (!vol->upcase)
-			goto error_close;
-	}
-	/* Read in the $DATA attribute value into the buffer. */
-	l = ntfs_attr_pread(na, 0, na->data_size, vol->upcase);
-	if (l != na->data_size) {
-		ntfs_log_error("Failed to read $UpCase, unexpected length "
-				"(%lld != %lld).\n", (long long)l,
-				(long long)na->data_size);
-		errno = EIO;
-		goto error_close;
-	}
-	/* Done with the $UpCase mft record. */
-	ntfs_attr_close(na);
+	i = ntfs_upcase_load(vol, ni);
+	eo = errno;
 	if (ntfs_inode_close(ni)) {
 		ntfs_log_perror("Failed to close $UpCase");
 		goto error_exit;
+	}
+	if (i) {
+		if (!NVolFsck(vol)) {
+			errno = eo;
+			goto error_exit;
+		}
+		ntfs_log_error("$UpCase cannot be read, using the default "
+				"table\n");
+		free(vol->upcase);
+		vol->upcase_len = ntfs_upcase_build_default(&vol->upcase);
+		if (!vol->upcase_len || !vol->upcase)
+			goto error_exit;
+		goto upcase_ok;
 	}
 	/* Consistency check of $UpCase, restricted to plain ASCII chars */
 	k = 0x20;
@@ -2677,10 +2707,6 @@ vol_info_done:
 	}
 
 	return vol;
-error_close :
-	ntfs_attr_close(na);
-	ntfs_inode_close(ni);
-	goto error_exit;
 io_error_exit:
 	errno = EIO;
 error_exit:

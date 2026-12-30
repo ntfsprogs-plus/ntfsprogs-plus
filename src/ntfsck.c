@@ -11955,10 +11955,13 @@ static int ntfsck_check_sii_ref(ntfs_attr *na,
 		pe->security_id == h->security_id && pe->length == h->length;
 	if (off + NTFSCK_SDS_BLOCK + len <= (u64)na->data_size &&
 			ntfs_attr_pread(na, off + NTFSCK_SDS_BLOCK, len, bb) ==
-			(s64)len && !memcmp(bb, h, sizeof(*h)) &&
-			ntfsck_sds_entry_valid(bb, len, 0, off))
-		fix = bb;
-	else if (self_offset) {
+			(s64)len) {
+		((SDS_ENTRY *)bb)->offset = h->offset;
+		if (!memcmp(bb, h, sizeof(*h)) &&
+				ntfsck_sds_entry_valid(bb, len, 0, off))
+			fix = bb;
+	}
+	if (!fix && self_offset) {
 		pe->offset = h->offset;
 		if (ntfsck_sds_entry_valid(pb, len, 0, off))
 			fix = pb;

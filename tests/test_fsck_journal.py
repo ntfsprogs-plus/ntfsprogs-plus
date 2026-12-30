@@ -2347,6 +2347,31 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(fixtures.u16(self.image.record(extent), 22), 0x3)
         self.result(0, "-n")
 
+    def test_duplicate_attribute_in_extent_is_deleted(self):
+        source = self.directory / "dup-extent.bin"
+        source.write_bytes(b"dup extent data")
+        run = fixtures.command("ntfscp", self.path, source, "/dup-extent.bin")
+        self.assertEqual(run.returncode, 0, (run.stdout + run.stderr).decode())
+        self.image = fixtures.Image(self.path)
+        base = self.image.find("dup-extent.bin")
+        extent = int(self.fixture_operation("--extent", self.path, base, "0x80"))
+        record = self.image.record(extent)
+        offset = self.image.attr(record)
+        copy = bytearray(record[offset:offset + fixtures.u32(record, offset + 4)])
+        struct.pack_into("<H", record, offset + 14, fixtures.u16(record, 40))
+        struct.pack_into("<H", record, 40, fixtures.u16(record, 40) + 1)
+        end = fixtures.u32(record, 24) - 8
+        record[end:end + len(copy) + 8] = copy + b"\xff\xff\xff\xff\0\0\0\0"
+        struct.pack_into("<I", record, 24, end + len(copy) + 8)
+        self.image.write_record(extent, record)
+        self.result(4, "-n")
+        self.result(1)
+        record = self.image.record(extent)
+        self.assertEqual([typ for _, typ, _ in self.image.attrs(record)], [0x80])
+        run = fixtures.command("ntfscat", self.path, "/dup-extent.bin")
+        self.assertEqual(run.stdout, b"dup extent data")
+        self.result(0, "-n")
+
     def test_base_mft_flags_still_derived_from_attributes(self):
         for directory in (False, True):
             with self.subTest(directory=directory):

@@ -11023,24 +11023,99 @@ static BOOL ntfsck_attr_list_references_extent(ntfs_inode *base_ni,
  * extents of a reachable base validates references present in its attribute
  * list, but it cannot find an allocated extent which no list references.
  */
+#define NTFSCK_MFT_CHUNK	64
+
+struct ntfsck_mft_chunk {
+	u8 *buf;
+	s64 start, len;
+};
+
+static MFT_RECORD *ntfsck_mft_chunk_record(ntfs_volume *vol,
+		struct ntfsck_mft_chunk *c, s64 mft_no)
+{
+	s64 br;
+
+	if (!c->buf)
+		c->buf = ntfs_malloc(NTFSCK_MFT_CHUNK <<
+				vol->mft_record_size_bits);
+	if (!c->buf)
+		return NULL;
+	if (mft_no < c->start || mft_no >= c->start + c->len) {
+		c->start = mft_no;
+		br = ntfs_attr_pread(vol->mft_na,
+				mft_no << vol->mft_record_size_bits,
+				NTFSCK_MFT_CHUNK << vol->mft_record_size_bits,
+				c->buf);
+		c->len = br > 0 ? br >> vol->mft_record_size_bits : 0;
+		if (!c->len)
+			return NULL;
+	}
+	return (MFT_RECORD *)(c->buf + ((mft_no - c->start) <<
+				vol->mft_record_size_bits));
+}
+
+struct ntfsck_raw_names {
+	FILE_NAME_ATTR *fn[8];
+	int n;
+	BOOL other;
+};
+
+static BOOL ntfsck_raw_names_cb(ATTR_RECORD *a, u32 offset, void *priv)
+{
+	struct ntfsck_raw_names *r = priv;
+	FILE_NAME_ATTR *fn;
+	u32 vlen = le32_to_cpu(a->value_length);
+
+	if (a->type == AT_ATTRIBUTE_LIST)
+		r->other = TRUE;
+	if (a->type != AT_FILE_NAME)
+		return TRUE;
+	fn = (FILE_NAME_ATTR *)((u8 *)a + le16_to_cpu(a->value_offset));
+	if (a->non_resident || r->n == 8 ||
+			vlen < offsetof(FILE_NAME_ATTR, file_name) ||
+			(u32)le16_to_cpu(a->value_offset) + vlen >
+			le32_to_cpu(a->length) ||
+			offsetof(FILE_NAME_ATTR, file_name) +
+			fn->file_name_length * sizeof(ntfschar) > vlen) {
+		r->other = TRUE;
+		return FALSE;
+	}
+	r->fn[r->n++] = fn;
+	return TRUE;
+}
+
+static MFT_RECORD *ntfsck_raw_names(ntfs_volume *vol,
+		struct ntfsck_mft_chunk *c, s64 mft_no, MFT_RECORD *m,
+		struct ntfsck_raw_names *r)
+{
+	MFT_RECORD *raw = ntfsck_mft_chunk_record(vol, c, mft_no);
+
+	memset(r, 0, sizeof(*r));
+	if (!raw || !ntfs_is_file_record(raw->magic) ||
+			!(raw->flags & MFT_RECORD_IN_USE) || raw->base_mft_record)
+		return NULL;
+	memcpy(m, raw, vol->mft_record_size);
+	if (ntfs_mst_post_read_fixup_warn((NTFS_RECORD *)m,
+				vol->mft_record_size, FALSE) ||
+			!ntfsck_walk_raw_record(vol, m, ntfsck_raw_names_cb, r) ||
+			r->other || !r->n)
+		return NULL;
+	return m;
+}
+
 static void ntfsck_verify_extent_records(ntfs_volume *vol)
 {
+	struct ntfsck_mft_chunk chunk = { NULL, 0, 0 };
 	MFT_RECORD *m;
-	u8 *chunk;
 	s64 nr_mft_records;
-	s64 mft_no, chunk_start = -1, chunk_len = 0;
-	const s64 chunk_records = 64;
+	s64 mft_no;
 
 	if (namespace_walk_failed)
 		return;
 
 	m = ntfs_malloc(vol->mft_record_size);
-	chunk = ntfs_malloc(chunk_records << vol->mft_record_size_bits);
-	if (!m || !chunk) {
-		free(m);
-		free(chunk);
+	if (!m)
 		return;
-	}
 
 	nr_mft_records = ntfsck_mft_reachable_records(vol);
 	for (mft_no = FILE_first_user; mft_no < nr_mft_records; mft_no++) {
@@ -11058,20 +11133,8 @@ static void ntfsck_verify_extent_records(ntfs_volume *vol)
 		bitmap_used = check_mftrec_in_use(vol, mft_no, 0);
 		if (bitmap_used < 0)
 			continue;
-		if (mft_no < chunk_start || mft_no >= chunk_start + chunk_len) {
-			chunk_start = mft_no;
-			chunk_len = ntfs_attr_pread(vol->mft_na,
-					mft_no << vol->mft_record_size_bits,
-					chunk_records << vol->mft_record_size_bits,
-					chunk) >> vol->mft_record_size_bits;
-			if (chunk_len <= 0) {
-				chunk_len = 0;
-				continue;
-			}
-		}
-		hdr = (MFT_RECORD *)(chunk + ((mft_no - chunk_start) <<
-					vol->mft_record_size_bits));
-		if (!ntfs_is_file_record(hdr->magic) ||
+		hdr = ntfsck_mft_chunk_record(vol, &chunk, mft_no);
+		if (!hdr || !ntfs_is_file_record(hdr->magic) ||
 				!(hdr->flags & MFT_RECORD_IN_USE) ||
 				!hdr->base_mft_record)
 			continue;
@@ -11129,7 +11192,7 @@ static void ntfsck_verify_extent_records(ntfs_volume *vol)
 
 		pctx.inum = mft_no;
 		fsck_err_found();
-		chunk_len = 0;
+		chunk.len = 0;
 		if (ntfs_fix_problem(vol, PR_ORPHANED_EXTENT_RECORD, &pctx)) {
 			if (ntfsck_check_mft_record_unused(vol, mft_no))
 				continue;
@@ -11147,7 +11210,7 @@ static void ntfsck_verify_extent_records(ntfs_volume *vol)
 		}
 	}
 
-	free(chunk);
+	free(chunk.buf);
 	free(m);
 }
 
@@ -11201,13 +11264,37 @@ out:
 static void ntfsck_fn_drop_identical_names(ntfs_inode *ni);
 static int ntfsck_fn_drop(ntfs_inode *ni, FILE_NAME_ATTR *fn);
 static int ntfsck_fn_fix_ctrl(ntfs_inode *ni, FILE_NAME_ATTR *fn, BOOL others);
+static int ntfsck_fn_identical_name(FILE_NAME_ATTR **names, int n);
+
+static BOOL ntfsck_raw_links_verified(MFT_RECORD *m,
+		struct ntfsck_raw_names *r, s64 mft_no)
+{
+	int i;
+
+	if (fsck_errors || mft_no >= fn_index_seen_size ||
+			r->n != fn_index_seen[mft_no] ||
+			r->n != le16_to_cpu(m->link_count) ||
+			ntfsck_fn_identical_name(r->fn, r->n) >= 0)
+		return FALSE;
+	for (i = 0; i < r->n; i++)
+		if (ntfsck_fn_has_ctrl(r->fn[i]))
+			return FALSE;
+	return TRUE;
+}
 
 static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 {
+	struct ntfsck_mft_chunk chunk = { NULL, 0, 0 };
+	struct ntfsck_raw_names r;
+	MFT_RECORD *m;
 	s64 nr_mft_records;
 	s64 mft_no;
+	int errors = fsck_errors;
 
 	if (namespace_walk_failed)
+		return;
+	m = ntfs_malloc(vol->mft_record_size);
+	if (!m)
 		return;
 
 	nr_mft_records = ntfsck_mft_reachable_records(vol);
@@ -11220,7 +11307,14 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 		int walk_ret, nbad = 0, nctrl = 0, i;
 		BOOL complete = TRUE;
 
+		if (fsck_errors != errors) {
+			chunk.len = 0;
+			errors = fsck_errors;
+		}
 		if (check_mftrec_in_use(vol, mft_no, 0) <= 0)
+			continue;
+		if (ntfsck_raw_names(vol, &chunk, mft_no, m, &r) &&
+				ntfsck_raw_links_verified(m, &r, mft_no))
 			continue;
 		ni = ntfsck_open_inode(vol, mft_no);
 		if (!ni)
@@ -11375,6 +11469,8 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 
 		ntfsck_close_inode(ni);
 	}
+	free(chunk.buf);
+	free(m);
 }
 
 enum {
@@ -11759,19 +11855,34 @@ static void ntfsck_normalize_file_name_namespaces(ntfs_volume *vol)
 		[FN_NS_WIN32_TO_POSIX] = PR_FN_DOS_NAME_MISSING,
 		[FN_NS_DROP_IDENTICAL] = PR_FN_NAME_DUPLICATE,
 	};
+	struct ntfsck_mft_chunk chunk = { NULL, 0, 0 };
+	struct ntfsck_raw_names r;
+	MFT_RECORD *m;
 	s64 nr_mft_records;
 	s64 mft_no;
+	int errors = fsck_errors;
 
 	if (namespace_walk_failed)
+		return;
+	m = ntfs_malloc(vol->mft_record_size);
+	if (!m)
 		return;
 
 	nr_mft_records = ntfsck_mft_reachable_records(vol);
 	for (mft_no = FILE_first_user; mft_no < nr_mft_records; mft_no++) {
 		ntfs_inode *ni;
-		int round;
+		int round, idx, partner;
 
+		if (fsck_errors != errors) {
+			chunk.len = 0;
+			errors = fsck_errors;
+		}
 		if (check_mftrec_in_use(vol, mft_no, 0) <= 0 ||
 				!ntfs_fsck_mftbmp_get(vol, mft_no))
+			continue;
+		if (ntfsck_raw_names(vol, &chunk, mft_no, m, &r) &&
+				ntfsck_fn_namespace_problem(r.fn, r.n, &idx,
+					&partner) == FN_NS_OK)
 			continue;
 		ni = ntfsck_open_inode(vol, mft_no);
 		if (!ni)
@@ -11815,6 +11926,8 @@ static void ntfsck_normalize_file_name_namespaces(ntfs_volume *vol)
 		}
 		ntfsck_close_inode(ni);
 	}
+	free(chunk.buf);
+	free(m);
 }
 
 /*

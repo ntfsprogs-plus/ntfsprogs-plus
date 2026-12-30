@@ -7398,16 +7398,122 @@ struct ntfsck_extend_entry {
 	FILE_NAME_ATTR *key;
 };
 
+static ntfs_inode *ntfsck_recreate_extend_dir(ntfs_volume *vol)
+{
+	const FILE_ATTR_FLAGS attrs = FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM;
+	ntfs_inode *ni, *root_ni;
+	ntfs_index_context *ictx;
+	STANDARD_INFORMATION si;
+	FILE_NAME_ATTR *fn = NULL;
+	ntfschar *name = NULL;
+	MFT_RECORD *m;
+	int name_len, fn_len;
+	BOOL indexed;
+
+	root_ni = ntfsck_open_inode(vol, FILE_root);
+	m = ntfs_calloc(vol->mft_record_size);
+	ni = ntfs_inode_allocate(vol);
+	name_len = ntfs_mbstoucs("$Extend", &name);
+	if (!root_ni || !m || !ni || name_len < 0 ||
+			ntfs_mft_record_layout(vol, FILE_Extend, m)) {
+		free(m);
+		free(ni);
+		ni = NULL;
+		goto out;
+	}
+	m->sequence_number = const_cpu_to_le16(FILE_Extend);
+	m->flags = MFT_RECORD_IN_USE | MFT_RECORD_IS_DIRECTORY;
+	m->link_count = const_cpu_to_le16(1);
+	ni->mft_no = FILE_Extend;
+	ni->mrec = m;
+	ni->flags = attrs;
+	ni->creation_time = ni->last_data_change_time =
+		ni->last_mft_change_time = ni->last_access_time =
+		ntfs_current_time();
+	ntfs_inode_mark_dirty(ni);
+
+	memset(&si, 0, sizeof(si));
+	si.creation_time = ni->creation_time;
+	si.last_data_change_time = ni->last_data_change_time;
+	si.last_mft_change_time = ni->last_mft_change_time;
+	si.last_access_time = ni->last_access_time;
+	si.file_attributes = attrs;
+	if (vol->secure_ni)
+		si.security_id = vol->secure_ni->security_id;
+	ni->security_id = si.security_id;
+	set_nino_flag(ni, v3_Extensions);
+	if (ntfs_attr_add(ni, AT_STANDARD_INFORMATION, AT_UNNAMED, 0,
+				(u8 *)&si, sizeof(si)) ||
+			(!si.security_id && ntfs_sd_add_everyone(ni)))
+		goto err;
+	fn_len = sizeof(FILE_NAME_ATTR) + name_len * sizeof(ntfschar);
+	fn = ntfs_calloc(fn_len);
+	if (!fn)
+		goto err;
+	fn->parent_directory = MK_LE_MREF(FILE_root,
+			le16_to_cpu(root_ni->mrec->sequence_number));
+	fn->creation_time = ni->creation_time;
+	fn->last_data_change_time = ni->last_data_change_time;
+	fn->last_mft_change_time = ni->last_mft_change_time;
+	fn->last_access_time = ni->last_access_time;
+	fn->file_attributes = attrs | FILE_ATTR_I30_INDEX_PRESENT;
+	fn->file_name_length = name_len;
+	fn->file_name_type = FILE_NAME_WIN32_AND_DOS;
+	memcpy(fn->file_name, name, name_len * sizeof(ntfschar));
+	if (ntfs_attr_add(ni, AT_FILE_NAME, AT_UNNAMED, 0, (u8 *)fn, fn_len) ||
+			ntfsck_create_empty_index_root(ni, NTFS_INDEX_I30, 4,
+				AT_FILE_NAME, COLLATION_FILE_NAME) ||
+			ntfs_inode_sync(ni))
+		goto err;
+
+	ictx = ntfs_index_ctx_get(root_ni, NTFS_INDEX_I30, 4);
+	if (!ictx)
+		goto err;
+	indexed = !ntfs_index_lookup(fn, fn_len, ictx);
+	ntfs_index_ctx_put(ictx);
+	if (!indexed && ntfs_index_add_filename(root_ni, fn,
+				MK_MREF(FILE_Extend, FILE_Extend)))
+		goto err;
+	ntfsck_set_mft_record_bitmap(ni, TRUE);
+	check_mftrec_in_use(vol, FILE_Extend, 1);
+	goto out;
+err:
+	NInoClearDirty(ni);
+	ntfs_inode_close(ni);
+	ni = NULL;
+out:
+	ntfsck_close_inode(root_ni);
+	free(fn);
+	free(name);
+	return ni;
+}
+
 static void ntfsck_check_extend_dir(ntfs_volume *vol)
 {
 	ntfs_inode *ni;
 	problem_context_t pctx = {0, };
+	MFT_RECORD *m;
+	BOOL unused;
 
 	if (vol->major_ver < 3)
 		return;
 	ni = ntfsck_open_inode(vol, FILE_Extend);
-	if (!ni)
-		return;
+	if (!ni) {
+		m = ntfs_malloc(vol->mft_record_size);
+		unused = m && !ntfs_mft_record_read(vol, FILE_Extend, m) &&
+			(!ntfs_is_file_record(m->magic) ||
+			 !(m->flags & MFT_RECORD_IN_USE));
+		free(m);
+		if (!unused)
+			return;
+		fsck_err_found();
+		if (!ntfs_fix_problem(vol, PR_EXTEND_MISSING, &pctx))
+			return;
+		ni = ntfsck_recreate_extend_dir(vol);
+		if (!ni)
+			return;
+		fsck_err_fixed();
+	}
 	if (ntfs_attr_exist(ni, AT_INDEX_ROOT, NTFS_INDEX_I30, 4))
 		goto out;
 	pctx.ni = ni;

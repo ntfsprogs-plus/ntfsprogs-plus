@@ -1381,6 +1381,20 @@ class RepairTests(unittest.TestCase):
         self.assertNotIn(0x90, [typ for _, typ, _ in Image(self.image).attrs(record)])
         self.check_only(0)
 
+    def test_free_extend_record_is_recreated(self):
+        fixture = Image(self.image)
+        record = fixture.record(11)
+        struct.pack_into("<H", record, 22, u16(record, 22) & ~1)
+        fixture.write_record(11, record)
+        self.assertIn("$Extend is missing", self.check_only(4))
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        record = Image(self.image).record(11)
+        self.assertEqual(u16(record, 22) & 3, 3)
+        listing = self.check_result(command("ntfsls", "-a", "-p", "/$Extend", self.image), 0)
+        for name in ("$ObjId", "$Quota", "$Reparse"):
+            self.assertIn(name, listing)
+        self.check_only(0)
+
     def test_documented_windows_si_flags_are_kept(self):
         # Windows sets documented attribute bits outside FILE_ATTR_VALID_FLAGS:
         # 0x120020 (ARCHIVE | NO_SCRUB_DATA | UNPINNED) was found on a real

@@ -1434,6 +1434,21 @@ class RepairTests(unittest.TestCase):
                         self.assertEqual(fixture.read_stream(runs, offset, 0x7c), entry)
                 self.check_only(0)
 
+    def test_secure_duplicate_id_keeps_indexed_entry(self):
+        sii = self.secure_values("$SII")
+        sdh = self.secure_values("$SDH")
+        fixture = Image(self.image)
+        runs = self.sds_runs(fixture)
+        for offset in (0x80, 0x40080):
+            fixture.write_stream(runs, offset + 4, struct.pack("<I", 0x100))
+        self.check_only(4)
+        output = self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertIn("security_id 0x100 is used by 2 entries; keeping the one at offset 0x0",
+                      output)
+        self.assertEqual(self.secure_values("$SII"), sii[:1])
+        self.assertEqual(self.secure_values("$SDH"), [v for v in sdh if v[1] == 0x100])
+        self.check_only(0)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

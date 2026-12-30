@@ -11044,22 +11044,28 @@ static int ntfsck_audit_secure_sii(ntfs_attr *na, ntfs_index_context *sii,
 	return bad;
 }
 
+struct ntfsck_sds_live {
+	SECURITY_DESCRIPTOR_HEADER h;
+	BOOL indexed;
+};
+
 static int ntfsck_sds_live_cmp(const void *a, const void *b)
 {
-	const SECURITY_DESCRIPTOR_HEADER *x = a, *y = b;
-	u32 xs = le32_to_cpu(x->security_id), ys = le32_to_cpu(y->security_id);
-	u64 xo = le64_to_cpu(x->offset), yo = le64_to_cpu(y->offset);
+	const struct ntfsck_sds_live *x = a, *y = b;
+	u32 xs = le32_to_cpu(x->h.security_id);
+	u32 ys = le32_to_cpu(y->h.security_id);
+	u64 xo = le64_to_cpu(x->h.offset), yo = le64_to_cpu(y->h.offset);
 
 	if (xs != ys)
 		return xs < ys ? -1 : 1;
 	return xo < yo ? -1 : xo > yo;
 }
 
-static int ntfsck_collect_secure_live(ntfs_attr *na, u8 *pbuf, u8 *bbuf,
-		SECURITY_DESCRIPTOR_HEADER **out)
+static int ntfsck_collect_secure_live(ntfs_attr *na, ntfs_index_context *sii,
+		u8 *pbuf, u8 *bbuf, struct ntfsck_sds_live **out)
 {
-	SECURITY_DESCRIPTOR_HEADER *live = NULL, *tmp;
-	int n = 0, alloc = 0, i, j;
+	struct ntfsck_sds_live *live = NULL, *tmp;
+	int n = 0, alloc = 0, i, j, k, keep;
 	s64 base;
 
 	for (base = 0; base < na->data_size; base += 2 * NTFSCK_SDS_BLOCK) {
@@ -11093,7 +11099,11 @@ static int ntfsck_collect_secure_live(ntfs_attr *na, u8 *pbuf, u8 *bbuf,
 						goto err;
 					live = tmp;
 				}
-				memcpy(&live[n++], src, sizeof(*live));
+				memcpy(&live[n].h, src, sizeof(live[n].h));
+				live[n].indexed = ntfsck_secure_is_live(sii,
+						live[n].h.security_id,
+						live[n].h.offset);
+				n++;
 			}
 			p = (p + length + NTFSCK_SDS_ALIGN - 1) &
 					~(s64)(NTFSCK_SDS_ALIGN - 1);
@@ -11102,10 +11112,21 @@ static int ntfsck_collect_secure_live(ntfs_attr *na, u8 *pbuf, u8 *bbuf,
 
 	if (n)
 		qsort(live, n, sizeof(*live), ntfsck_sds_live_cmp);
-	for (i = j = 0; i < n; i++) {
-		if (i + 1 < n && live[i + 1].security_id == live[i].security_id)
-			continue;
-		live[j++] = live[i];
+	for (i = j = 0; i < n; i = k) {
+		keep = -1;
+		for (k = i; k < n && live[k].h.security_id ==
+				live[i].h.security_id; k++)
+			if (live[k].indexed)
+				keep = k;
+		if (keep < 0)
+			keep = k - 1;
+		if (k - i > 1)
+			ntfs_log_error("$Secure $SDS: security_id 0x%x is used "
+					"by %d entries; keeping the one at offset "
+					"0x%"PRIx64"\n",
+					le32_to_cpu(live[i].h.security_id), k - i,
+					le64_to_cpu(live[keep].h.offset));
+		live[j++] = live[keep];
 	}
 	*out = live;
 	return j;
@@ -11115,7 +11136,7 @@ err:
 }
 
 static int ntfsck_rebuild_secure_sii(ntfs_inode *ni,
-		const SECURITY_DESCRIPTOR_HEADER *live, int nr_live)
+		const struct ntfsck_sds_live *live, int nr_live)
 {
 	int i;
 
@@ -11123,7 +11144,7 @@ static int ntfsck_rebuild_secure_sii(ntfs_inode *ni,
 				COLLATION_NTOFS_ULONG))
 		return -1;
 	for (i = 0; i < nr_live; i++)
-		if (ntfsck_secure_index_add(ni, TRUE, &live[i]))
+		if (ntfsck_secure_index_add(ni, TRUE, &live[i].h))
 			return -1;
 	return ntfs_inode_sync(ni);
 }
@@ -11153,10 +11174,11 @@ static void ntfsck_check_secure(ntfs_inode *ni)
 	ntfs_volume *vol = ni->vol;
 	ntfs_attr *na;
 	ntfs_index_context *sii = NULL, *sdh = NULL;
-	SECURITY_DESCRIPTOR_HEADER *live = NULL;
+	struct ntfsck_sds_live *live = NULL;
 	u8 *pbuf = NULL, *bbuf = NULL;
 	s64 data_size, base;
 	int sdh_bad = 0, sii_bad = 0, nr_live;
+	BOOL rebuilt;
 	problem_context_t pctx = {0, };
 
 	na = ntfs_attr_open(ni, AT_DATA, STREAM_SDS, 4);
@@ -11192,16 +11214,17 @@ static void ntfsck_check_secure(ntfs_inode *ni)
 	if (sii_bad) {
 		fsck_err_found();
 		if (ntfs_fix_problem(vol, PR_SECURE_SII_REBUILD, &pctx)) {
-			nr_live = ntfsck_collect_secure_live(na, pbuf, bbuf,
-					&live);
+			nr_live = ntfsck_collect_secure_live(na, sii, pbuf,
+					bbuf, &live);
 			if (sii)
 				ntfs_index_ctx_put(sii);
 			sii = NULL;
-			if (nr_live >= 0 &&
-					!ntfsck_rebuild_secure_sii(ni, live, nr_live))
-				fsck_err_fixed();
+			rebuilt = nr_live >= 0 &&
+				!ntfsck_rebuild_secure_sii(ni, live, nr_live);
 			if (ntfs_attr_exist(ni, AT_INDEX_ROOT, NTFS_INDEX_SII, 4))
 				sii = ntfs_index_ctx_get(ni, NTFS_INDEX_SII, 4);
+			if (rebuilt && sii && !ntfsck_rebuild_secure_sdh(ni, sii))
+				fsck_err_fixed();
 		}
 	}
 

@@ -2071,6 +2071,26 @@ class JournalTests(unittest.TestCase):
                 self.assertEqual(self.listing("/sizes"),
                                  ["f%03d" % i for i in range(count)])
 
+    def test_view_index_bitmap_matches_used_blocks(self):
+        files = self.fixture_operation("--files", self.path, 5, "o", 40).split()
+        for i, number in enumerate(files):
+            self.fixture_operation("--objid", self.path, number, bytes([i + 1] * 16).hex())
+        objid = self.image.find("$ObjId")
+        record = self.image.record(objid)
+        runs = self.image.runs(record, self.image.attr(record, 0xa0, "$O"))
+        self.assertGreater(sum(count for _, _, count in runs), 0)
+        offset = self.image.attr(record, 0xb0, "$O")
+        self.assertEqual(record[offset + 8], 0)
+        value = offset + fixtures.u16(record, offset + 20)
+        bitmap = bytes(record[value:value + 8])
+        record[value + 7] |= 0x80
+        self.image.write_record(objid, record)
+        self.assertIn("does not match the index blocks in use", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        record = self.image.record(objid)
+        self.assertEqual(bytes(record[value:value + 8]), bitmap)
+
     def filename_parents(self, number):
         record = self.image.record(number)
         parents = []

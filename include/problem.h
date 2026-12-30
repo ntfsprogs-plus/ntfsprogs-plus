@@ -140,6 +140,7 @@ typedef enum {
 	PR_IDX_ENTRY_DUPLICATE,
 	PR_IDX_ALLOC_SIZE_NOT_BLOCKS,
 	PR_IDX_ROOT_SLACK,
+	PR_VIEW_IDX_BITMAP_MISMATCH,
 } problem_code_t;
 
 typedef struct problem_context {

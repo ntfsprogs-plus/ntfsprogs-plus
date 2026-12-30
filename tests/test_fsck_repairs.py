@@ -236,6 +236,13 @@ class RepairTests(unittest.TestCase):
              "-o", str(cls.orphan_fixture)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         require(result.returncode == 0, result.stderr.decode(errors="replace"))
+        cls.bad_sector_preload = cls.directory / "bad_sector_preload.so"
+        result = subprocess.run(
+            ["cc", "-O2", "-shared", "-fPIC",
+             str(source.with_name("bad_sector_preload.c")), "-ldl",
+             "-o", str(cls.bad_sector_preload)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        require(result.returncode == 0, result.stderr.decode(errors="replace"))
 
     @classmethod
     def tearDownClass(cls):
@@ -1015,6 +1022,53 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(end, fixture.nr_clusters)
         for lcn in expected:
             self.assertTrue(self.bitmap_cluster_used(fixture, lcn))
+
+    def scan_bad(self, mode, clusters):
+        fixture = Image(self.image)
+        env = os.environ.copy()
+        env["LC_ALL"] = "C"
+        env["LD_PRELOAD"] = str(self.bad_sector_preload)
+        env["NTFSCK_TEST_BAD_AT"] = ",".join(
+            str(lcn * fixture.cluster_size + fixture.sector_size)
+            for lcn in clusters)
+        before = hashlib.sha256(self.image.read_bytes()).digest()
+        result = subprocess.run(
+            [str(BUILD_DIR / "src" / "ntfsck"), mode, "--scan-bad",
+             str(self.image)], input=b"", stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=env, timeout=60, check=False)
+        if mode == "-n":
+            self.assertEqual(hashlib.sha256(self.image.read_bytes()).digest(),
+                             before)
+        return result
+
+    def test_scan_bad_adds_unreadable_free_clusters(self):
+        bad = [5000, 5001, 5003]
+        fixture = Image(self.image)
+        for lcn in bad:
+            self.assertFalse(self.bitmap_cluster_used(fixture, lcn))
+        output = self.check_result(self.scan_bad("-n", bad), 4)
+        self.assertIn("3 free cluster(s) cannot be read", output)
+        output = self.check_result(self.scan_bad("-a", bad), 1)
+        self.assertIn("Verify every cluster", output)
+        self.assert_badclus(bad)
+        self.check_only(0)
+        self.check_result(self.scan_bad("-n", bad), 0)
+
+    def test_scan_bad_reports_unreadable_file_cluster(self):
+        payload = bytes(range(256)) * 64
+        fixture, number = self.add_file("payload.bin", payload)
+        runs, _ = fixture.data_stream(fixture.record(number))
+        lcn = runs[0][1] + 1
+        output = self.check_result(self.scan_bad("-n", [lcn]), 4)
+        self.assertIn("Inode %d: clusters %d-%d (attribute 0x80, vcn 1)"
+                      % (number, lcn, lcn), output)
+        output = self.check_result(self.scan_bad("-a", [lcn]), 4)
+        self.assertIn("Inode %d: clusters %d-%d" % (number, lcn, lcn), output)
+        self.assert_badclus([])
+        fixture = Image(self.image)
+        self.assertEqual(fixture.data_stream(fixture.record(number))[0], runs)
+        self.assertEqual(fixture.read_stream(runs, 0, len(payload)), payload)
+        self.check_only(0)
 
     def test_badclus_missing_bitmap_bit_is_restored(self):
         self.install_badclus([5000], mark_bitmap=False)

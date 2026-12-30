@@ -24,6 +24,9 @@
 #ifdef HAVE_FCNTL_H
 #include <fcntl.h>
 #endif
+#ifdef HAVE_UNISTD_H
+#include <unistd.h>
+#endif
 
 #include <layout.h>
 #include <acls.h>
@@ -154,6 +157,7 @@ static BOOL opt_salvage;
  */
 static BOOL opt_force;
 static BOOL opt_reset_log;
+static BOOL opt_scan_bad;
 
 struct dir {
 	struct ntfs_list_head list;
@@ -407,6 +411,8 @@ static void usage(int error)
 		"			(the hibernation image is discarded)\n"
 		"    --reset-log		reset a $LogFile that cannot be replayed\n"
 		"			(its unreplayed changes are lost)\n"
+		"    --scan-bad		read every cluster; add unreadable free clusters\n"
+		"			to $BadClus and report unreadable files\n"
 		"-D, --scratch-dir DIR	back the cluster bitmap with a scratch file under DIR\n"
 		"			(use a filesystem other than the volume being checked)\n"
 		"-v, --verbose		verbose\n"
@@ -438,6 +444,7 @@ static const struct option opts[] = {
 	{"salvage",		no_argument,		NULL,	'S' },
 	{"force",		no_argument,		NULL,	'f' },
 	{"reset-log",		no_argument,		NULL,	'L' },
+	{"scan-bad",		no_argument,		NULL,	'B' },
 	{"scratch-dir",		required_argument,	NULL,	'D' },
 	{"verbose",		no_argument,		NULL,	'v' },
 	{"version",		no_argument,		NULL,	'V' },
@@ -14070,6 +14077,261 @@ static int ntfsck_finish_badclus(ntfs_volume *vol)
 	return STATUS_OK;
 }
 
+#define NTFSCK_SCAN_CHUNK	(1 << 20)
+
+static struct {
+	LCN *lcns;
+	size_t count;
+	size_t capacity;
+	BOOL done;
+} scan_bad;
+
+struct scan_bad_owner {
+	u64 mft_no;
+	VCN vcn;
+	u32 type;
+	BOOL found;
+};
+
+static BOOL ntfsck_badclus_contains(LCN lcn)
+{
+	size_t lo = 0, hi = badclus.count;
+
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		const runlist_element *r = &badclus.ranges[mid];
+
+		if (lcn < r->lcn)
+			hi = mid;
+		else if (lcn >= r->lcn + r->length)
+			lo = mid + 1;
+		else
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static int ntfsck_scan_bad_note(LCN lcn)
+{
+	LCN *lcns;
+	size_t capacity;
+
+	if (scan_bad.count == scan_bad.capacity) {
+		capacity = scan_bad.capacity ? scan_bad.capacity * 2 : 64;
+		lcns = ntfs_realloc(scan_bad.lcns, capacity * sizeof(*lcns));
+		if (!lcns)
+			return STATUS_ERROR;
+		scan_bad.lcns = lcns;
+		scan_bad.capacity = capacity;
+	}
+	scan_bad.lcns[scan_bad.count++] = lcn;
+	return STATUS_OK;
+}
+
+static int ntfsck_scan_bad_read(ntfs_volume *vol)
+{
+	s64 csize = vol->cluster_size, lcn, i, n, dev_size;
+	s64 step = max((s64)1, (s64)(NTFSCK_SCAN_CHUNK >> vol->cluster_size_bits));
+	int fd, ret = STATUS_ERROR;
+	u8 *buf;
+
+	buf = ntfs_malloc(step * csize);
+	if (!buf)
+		return STATUS_ERROR;
+	fd = open(vol->dev->d_name, O_RDONLY);
+	if (fd < 0) {
+		ntfs_log_perror("Failed to open %s for the surface scan",
+				vol->dev->d_name);
+		free(buf);
+		return STATUS_ERROR;
+	}
+	dev_size = lseek(fd, 0, SEEK_END);
+	progress_init(&prog, 0, vol->nr_clusters, 1000, pb_flags);
+	for (lcn = 0; lcn < vol->nr_clusters; lcn += n) {
+		n = min(step, vol->nr_clusters - lcn);
+		if (pread(fd, buf, n * csize, lcn * csize) != n * csize) {
+			for (i = lcn; i < lcn + n; i++) {
+				ssize_t got;
+
+				if (ntfsck_badclus_contains(i))
+					continue;
+				got = pread(fd, buf, csize, i * csize);
+				if (got == csize)
+					continue;
+				if (got >= 0 && i * csize + got >= dev_size) {
+					ntfs_log_verbose("Surface scan stopped at the "
+							"end of the device, cluster "
+							"%"PRId64".\n", i);
+					ret = STATUS_OK;
+					goto out;
+				}
+				if (ntfsck_scan_bad_note(i))
+					goto out;
+			}
+		}
+		progress_update(&prog, lcn + n);
+	}
+	ret = STATUS_OK;
+out:
+	close(fd);
+	free(buf);
+	return ret;
+}
+
+static int ntfsck_scan_bad_find_owners(ntfs_volume *vol, const LCN *lcns,
+		size_t count, struct scan_bad_owner *own)
+{
+	s64 mft_no, nr_mft_records = ntfsck_mft_reachable_records(vol);
+	MFT_RECORD *m;
+
+	m = ntfs_malloc(vol->mft_record_size);
+	if (!m)
+		return STATUS_ERROR;
+	for (mft_no = 0; mft_no < nr_mft_records; mft_no++) {
+		ntfs_attr_search_ctx *ctx;
+		u64 base;
+
+		if (ntfs_mft_record_read(vol, mft_no, m) ||
+				!ntfs_is_file_record(m->magic) ||
+				!(m->flags & MFT_RECORD_IN_USE))
+			continue;
+		base = MREF_LE(m->base_mft_record);
+		if (!base)
+			base = mft_no;
+		ctx = ntfs_attr_get_search_ctx(NULL, m);
+		if (!ctx) {
+			free(m);
+			return STATUS_ERROR;
+		}
+		while (!ntfs_attrs_walk(ctx)) {
+			ATTR_RECORD *a = ctx->attr;
+			runlist_element *rl, *r;
+
+			if (!a->non_resident ||
+					(base == FILE_BadClus && ntfsck_is_bad_stream(a)))
+				continue;
+			rl = ntfs_mapping_pairs_decompress(vol, a, NULL);
+			if (!rl)
+				continue;
+			for (r = rl; r->length; r++) {
+				size_t lo = 0, hi = count;
+
+				if (r->lcn < 0)
+					continue;
+				while (lo < hi) {
+					size_t mid = lo + (hi - lo) / 2;
+
+					if (lcns[mid] < r->lcn)
+						lo = mid + 1;
+					else
+						hi = mid;
+				}
+				for (; lo < count && lcns[lo] < r->lcn + r->length; lo++) {
+					own[lo].found = TRUE;
+					own[lo].mft_no = base;
+					own[lo].type = le32_to_cpu(a->type);
+					own[lo].vcn = r->vcn + lcns[lo] - r->lcn;
+				}
+			}
+			free(rl);
+		}
+		ntfs_attr_put_search_ctx(ctx);
+	}
+	free(m);
+	return STATUS_OK;
+}
+
+static BOOL ntfsck_lcn_in_use(ntfs_volume *vol, LCN lcn)
+{
+	s64 byte = lcn >> NTFSCK_BYTE_TO_BITS;
+	u8 *bm = ntfs_fsck_find_lcnbmp_block(vol, byte);
+
+	return (bm[byte & (NTFS_BUF_SIZE - 1)] >> (lcn & 7)) & 1;
+}
+
+static int ntfsck_scan_bad_clusters(ntfs_volume *vol)
+{
+	struct scan_bad_owner *own = NULL;
+	problem_context_t pctx = {0, };
+	size_t i, j, count = 0, nfree = 0, first = badclus.count;
+	LCN *lcns = NULL;
+	int ret = STATUS_ERROR;
+
+	if (!opt_scan_bad)
+		return STATUS_OK;
+	fsck_start_step("Verify every cluster of the volume.");
+	if (!scan_bad.done) {
+		if (ntfsck_scan_bad_read(vol)) {
+			fsck_end_step();
+			return STATUS_ERROR;
+		}
+		scan_bad.done = TRUE;
+	}
+	fsck_end_step();
+	if (!scan_bad.count)
+		return STATUS_OK;
+	lcns = ntfs_malloc(scan_bad.count * sizeof(*lcns));
+	own = ntfs_calloc(scan_bad.count * sizeof(*own));
+	if (!lcns || !own)
+		goto out;
+	for (i = 0; i < scan_bad.count; i++)
+		if (!ntfsck_badclus_contains(scan_bad.lcns[i]))
+			lcns[count++] = scan_bad.lcns[i];
+	if (count && ntfsck_scan_bad_find_owners(vol, lcns, count, own))
+		goto out;
+	for (i = 0; i < count; i = j) {
+		for (j = i + 1; j < count && own[j].found == own[i].found &&
+				lcns[j] == lcns[j - 1] + 1 &&
+				(!own[i].found || (own[j].mft_no == own[i].mft_no &&
+				 own[j].type == own[i].type &&
+				 own[j].vcn == own[j - 1].vcn + 1)); j++)
+			;
+		if (own[i].found) {
+			fsck_err_found();
+			ntfs_log_error("Inode %"PRIu64": clusters %"PRId64"-%"PRId64
+					" (attribute 0x%x, vcn %"PRId64") cannot be "
+					"read; restore the file from a backup.\n",
+					own[i].mft_no, lcns[i], lcns[j - 1],
+					own[i].type, own[i].vcn);
+		} else
+			nfree += j - i;
+	}
+	for (i = 0; i < count; i++) {
+		if (own[i].found || !ntfsck_lcn_in_use(vol, lcns[i]))
+			continue;
+		fsck_err_found();
+		ntfs_log_error("Cluster %"PRId64" is in use but cannot be read.\n",
+				lcns[i]);
+		nfree--;
+		own[i].found = TRUE;
+	}
+	if (nfree) {
+		fsck_err_found();
+		pctx.dsize = nfree;
+		if (ntfs_fix_problem(vol, PR_BADCLUS_ADD, &pctx)) {
+			for (i = 0; i < count; i++)
+				if (!own[i].found &&
+						ntfsck_badclus_add_range(vol, lcns[i], 1))
+					goto out;
+			if (ntfsck_badclus_reserve(vol, first))
+				goto out;
+			ntfsck_badclus_merge_ranges();
+			if (ntfsck_rebuild_badclus(vol))
+				goto out;
+			for (i = 0; i < count; i++)
+				if (!own[i].found &&
+						ntfs_bitmap_set_bit(vol->lcnbmp_na, lcns[i]))
+					goto out;
+			fsck_err_fixed();
+		}
+	}
+	ret = STATUS_OK;
+out:
+	free(lcns);
+	free(own);
+	return ret;
+}
+
 static int ntfsck_check_orphaned_mft(ntfs_volume *vol)
 {
 	struct orphan_mft *entry = NULL;
@@ -15553,6 +15815,8 @@ static int ntfsck_run_repair_passes(ntfs_volume *vol, BOOL *orphan_changed)
 	ntfsck_apply_deferred_reparse_repairs(vol);
 	ntfsck_check_object_id_index(vol);
 	ntfsck_check_usnjrnl(vol);
+	if (ntfsck_scan_bad_clusters(vol))
+		ret = -1;
 
 out:
 	if (badclus.ni) {
@@ -15711,6 +15975,9 @@ conflict_option:
 			break;
 		case 'L':
 			opt_reset_log = TRUE;
+			break;
+		case 'B':
+			opt_scan_bad = TRUE;
 			break;
 		case 'D':
 			/* Consumed by libntfs ntfs_fsck_mount() via getenv(). */

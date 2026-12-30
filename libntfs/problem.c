@@ -489,6 +489,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_SI_SPARSE_FLAG_UNUSED,
 		"Inode(@In): $STANDARD_INFORMATION is flagged sparse but no stream is sparse. Clear the flag",
 	},
+	{ PR_BADCLUS_ADD,
+		"@Sd free cluster(s) cannot be read. Add them to the Bad Clusters File",
+	},
 	{ 0, },
 };
 

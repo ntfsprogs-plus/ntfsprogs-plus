@@ -1888,6 +1888,45 @@ class JournalTests(unittest.TestCase):
             offset += length
         return entries
 
+    def index_blocks(self, number):
+        record = self.image.record(number)
+        root = self.image.attr(record, 0x90, "$I30")
+        block_size = fixtures.u32(record, root + fixtures.u16(record, root + 20) + 8)
+        runs = self.image.runs(record, self.image.attr(record, 0xa0, "$I30"))
+        unit = self.image.cluster_size if self.image.cluster_size <= block_size else 512
+        return runs, block_size, unit
+
+    def read_index_block(self, number, vcn):
+        runs, size, unit = self.index_blocks(number)
+        block = bytearray(self.image.read_stream(runs, vcn * unit, size))
+        usa, count = struct.unpack_from("<HH", block, 4)
+        for sector in range(1, count):
+            tail = sector * 512 - 2
+            block[tail:tail + 2] = block[usa + 2 * sector:usa + 2 * sector + 2]
+        return block
+
+    def write_index_block(self, number, vcn, block):
+        runs, size, unit = self.index_blocks(number)
+        block = bytearray(block)
+        usa, count = struct.unpack_from("<HH", block, 4)
+        for sector in range(1, count):
+            tail = sector * 512 - 2
+            block[usa + 2 * sector:usa + 2 * sector + 2] = block[tail:tail + 2]
+            block[tail:tail + 2] = block[usa:usa + 2]
+        self.image.write_stream(runs, vcn * unit, bytes(block))
+
+    @staticmethod
+    def node_entries(data, header):
+        offset = header + fixtures.u32(data, header)
+        entries = []
+        while True:
+            length, flags = fixtures.u16(data, offset + 8), data[offset + 12]
+            vcn = fixtures.u64(data, offset + length - 8) if flags & 1 else None
+            entries.append((offset, length, flags, vcn))
+            if flags & 2:
+                return entries
+            offset += length
+
     def listing(self, path):
         run = fixtures.command("ntfsls", "-a", "-p", path, self.path)
         self.assertEqual(run.returncode, 0, run.stderr.decode())
@@ -1932,6 +1971,50 @@ class JournalTests(unittest.TestCase):
                 self.result(0, "-n")
                 self.assertEqual(self.listing("/noroot"),
                                  ["f%03d" % i for i in range(count)])
+
+    def test_index_tree_shape_is_checked(self):
+        prefix = "x" * 40 + "_"
+        for damage in ("depth", "mixed", "empty"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                number = int(self.fixture_operation("--mkdir", self.path, 5, "tree"))
+                self.fixture_operation("--files", self.path, number, prefix, 300)
+                record = self.image.record(number)
+                root = self.image.attr(record, 0x90, "$I30")
+                header = root + fixtures.u16(record, root + 20) + 16
+                entries = self.node_entries(record, header)
+                self.assertEqual(len(entries), 2)
+                if damage == "depth":
+                    offset, length, _, vcn = entries[-1]
+                    child = self.node_entries(self.read_index_block(number, vcn), 0x18)
+                    self.assertIsNotNone(child[0][3])
+                    struct.pack_into("<Q", record, offset + length - 8, child[0][3])
+                    self.image.write_record(number, record)
+                    message = "not all at the same depth"
+                elif damage == "empty":
+                    vcn = self.node_entries(self.read_index_block(number, entries[0][3]),
+                                            0x18)[0][3]
+                    block = self.read_index_block(number, vcn)
+                    offset = 0x18 + fixtures.u32(block, 0x18)
+                    struct.pack_into("<QHHBxxx", block, offset, 0, 16, 0, 2)
+                    struct.pack_into("<I", block, 0x18 + 4, offset + 16 - 0x18)
+                    self.write_index_block(number, vcn, block)
+                    message = "has an empty leaf block"
+                else:
+                    parent = self.node_entries(self.read_index_block(number, entries[0][3]),
+                                               0x18)
+                    vcn = parent[0][3]
+                    block = self.read_index_block(number, vcn)
+                    offset = self.node_entries(block, 0x18)[-1][0]
+                    struct.pack_into("<HHBxxxQ", block, offset + 8, 24, 0, 3, parent[1][3])
+                    struct.pack_into("<I", block, 0x18 + 4, fixtures.u32(block, 0x18 + 4) + 8)
+                    self.write_index_block(number, vcn, block)
+                    message = "mixes leaf and node entries"
+                self.assertIn(message, self.result(4, "-n"))
+                self.result(1)
+                self.result(0, "-n")
+                self.assertEqual(self.listing("/tree"),
+                                 ["%s%03d" % (prefix, i) for i in range(300)])
 
     def filename_parents(self, number):
         record = self.image.record(number)

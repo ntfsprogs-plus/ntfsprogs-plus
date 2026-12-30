@@ -8005,6 +8005,9 @@ out:
 
 /* ntfsck_check_entries_order() found two entries carrying the same key. */
 #define NTFSCK_ORDER_DUPLICATE	1
+#define NTFSCK_ORDER_LEAF_DEPTH	2
+#define NTFSCK_ORDER_MIXED_NODE	3
+#define NTFSCK_ORDER_EMPTY_LEAF	4
 
 /*
  * State shared across one in-order index tree walk. The previously visited
@@ -8019,6 +8022,7 @@ struct ntfsck_order_walk {
 	u8 *visited;	/* index blocks already descended into */
 	u64 max_ib_bits;
 	int depth;
+	int leaf_depth;
 	BOOL collect_dups;
 	struct ntfs_list_head dups;
 };
@@ -8037,12 +8041,25 @@ static int ntfsck_check_entries_order(struct ntfsck_order_walk *ow,
 	ntfs_index_context *ictx = ow->ictx;
 	ntfs_volume *vol = ictx->ni->vol;
 	INDEX_ENTRY *ie = (INDEX_ENTRY *)entries;
+	BOOL is_node = FALSE;
 	u16 key_len;
 
 	for (;; ie = (INDEX_ENTRY *)((u8 *)ie + le16_to_cpu(ie->length))) {
 		if ((u8 *)ie + sizeof(INDEX_ENTRY_HEADER) > entries_end ||
 				(u8 *)ie + le16_to_cpu(ie->length) > entries_end)
 			return STATUS_ERROR;
+
+		if ((u8 *)ie == entries) {
+			is_node = !!(ie->ie_flags & INDEX_ENTRY_NODE);
+			if (!is_node && ow->depth &&
+					(ie->ie_flags & INDEX_ENTRY_END))
+				return NTFSCK_ORDER_EMPTY_LEAF;
+			if (!is_node && ow->leaf_depth < 0)
+				ow->leaf_depth = ow->depth;
+			else if (!is_node && ow->leaf_depth != ow->depth)
+				return NTFSCK_ORDER_LEAF_DEPTH;
+		} else if (!!(ie->ie_flags & INDEX_ENTRY_NODE) != is_node)
+			return NTFSCK_ORDER_MIXED_NODE;
 
 		if (ie->ie_flags & INDEX_ENTRY_NODE) {
 			VCN sub_vcn = ntfs_ie_get_vcn(ie);
@@ -8586,6 +8603,7 @@ check_order:
 			.ictx = ictx,
 			.collate = collate,
 			.max_ib_bits = max_ib_bits,
+			.leaf_depth = -1,
 			.collect_dups = is_i30,
 		};
 		int order_ret = STATUS_OK;
@@ -8604,6 +8622,18 @@ check_order:
 			if (order_ret == NTFSCK_ORDER_DUPLICATE)
 				ntfs_log_error("Index of inode(%"PRIu64") has "
 						"duplicate keys\n", ni->mft_no);
+			else if (order_ret == NTFSCK_ORDER_LEAF_DEPTH)
+				ntfs_log_error("Index leaves of inode(%"PRIu64
+						") are not all at the same "
+						"depth\n", ni->mft_no);
+			else if (order_ret == NTFSCK_ORDER_MIXED_NODE)
+				ntfs_log_error("Index node of inode(%"PRIu64
+						") mixes leaf and node "
+						"entries\n", ni->mft_no);
+			else if (order_ret == NTFSCK_ORDER_EMPTY_LEAF)
+				ntfs_log_error("Index of inode(%"PRIu64") has "
+						"an empty leaf block\n",
+						ni->mft_no);
 			else
 				ntfs_log_error("Index entries of inode(%"PRIu64
 						") are out of order across "

@@ -526,6 +526,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_FN_NAME_CTRL_RENAME,
 		"Inode(@In): its file name contains control characters. Replace them with '_'",
 	},
+	{ PR_INDEX_ROOT_STRAY,
+		"Inode(@In): has an index root not named $I30. Remove it",
+	},
 	{ 0, },
 };
 

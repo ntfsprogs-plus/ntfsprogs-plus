@@ -564,6 +564,18 @@ error_exit:
 	return -1;
 }
 
+static BOOL ntfs_mftmirr_run_ok(ntfs_volume *vol)
+{
+	ntfs_attr *na = vol->mftmirr_na;
+	s64 size = (s64)vol->mftmirr_size << vol->mft_record_size_bits;
+
+	return na && NAttrNonResident(na) &&
+		!ntfs_attr_map_runlist(na, 0) && na->rl &&
+		!na->rl[0].vcn && na->rl[0].lcn >= 0 &&
+		na->rl[0].length <= vol->nr_clusters - na->rl[0].lcn &&
+		(na->rl[0].length << vol->cluster_size_bits) >= size;
+}
+
 /**
  * ntfs_mftmirr_load - load the $MFTMirr and setup the ntfs volume with it
  * @vol:	ntfs volume whose $MFTMirr to load
@@ -594,16 +606,18 @@ static int ntfs_mftmirr_load(ntfs_volume *vol)
 	}
 
 	vol->mftmirr_na = ntfs_attr_open(vol->mftmirr_ni, AT_DATA, AT_UNNAMED, 0);
-	if (!vol->mftmirr_na) {
+	if (NVolFsck(vol) || NVolReadOnly(vol)) {
+		if (ntfs_mftmirr_run_ok(vol))
+			vol->mftmirr_lcn = vol->mftmirr_na->rl->lcn;
+		else
+			NVolSetMftMirrBad(vol);
+	} else if (!vol->mftmirr_na) {
 		ntfs_log_perror("Failed to open $MFTMirr/$DATA");
 		goto error_exit;
-	}
-
-	if (ntfs_attr_map_runlist(vol->mftmirr_na, 0) < 0) {
+	} else if (ntfs_attr_map_runlist(vol->mftmirr_na, 0) < 0) {
 		ntfs_log_perror("Failed to map runlist of $MFTMirr/$DATA");
 		goto error_exit;
-	}
-	if (vol->mftmirr_na->rl->lcn != vol->mftmirr_lcn) {
+	} else if (vol->mftmirr_na->rl->lcn != vol->mftmirr_lcn) {
 		ntfs_log_error("Bad $MFTMirr lcn 0x%llx, want 0x%llx\n",
 				(long long)vol->mftmirr_na->rl->lcn,
 				(long long)vol->mftmirr_lcn);
@@ -969,6 +983,8 @@ static int ntfs_mount_mark_dirty_from_disk(ntfs_volume *vol)
 		int set;
 
 		copy[k] = (MFT_RECORD *)(buf + k * vol->mft_record_size);
+		if (k && NVolMftMirrBad(vol))
+			continue;
 		/* A copy that cannot be read fails the check. */
 		if (ntfs_mst_pread(vol->dev, (lcn[k] << vol->cluster_size_bits) +
 					FILE_Volume * vol->mft_record_size, 1,
@@ -992,7 +1008,7 @@ static int ntfs_mount_mark_dirty_from_disk(ntfs_volume *vol)
 		ret = ntfs_mount_no_mark();
 		goto out;
 	}
-	for (k = 0; k < 2; k++)
+	for (k = 0; k < (NVolMftMirrBad(vol) ? 1 : 2); k++)
 		if (ntfs_recover_mft(vol, fix, lcn[k], FILE_Volume))
 			goto out;
 	ret = 0;
@@ -2122,8 +2138,16 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 		goto error_exit;
 	}
 
-	l = ntfs_attr_mst_pread(vol->mftmirr_na, 0, vol->mftmirr_size,
-			vol->mft_record_size, m2);
+	if (NVolMftMirrBad(vol)) {
+		memset(m2, 0, vol->mftmirr_size << vol->mft_record_size_bits);
+		if (vol->mftmirr_na)
+			ntfs_attr_mst_pread(vol->mftmirr_na, 0,
+					vol->mftmirr_size,
+					vol->mft_record_size, m2);
+		l = vol->mftmirr_size;
+	} else
+		l = ntfs_attr_mst_pread(vol->mftmirr_na, 0, vol->mftmirr_size,
+				vol->mft_record_size, m2);
 	if (l != vol->mftmirr_size) {
 		if (l == -1) {
 			ntfs_log_perror("Failed to read $MFTMirr");
@@ -2181,6 +2205,8 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 				continue;
 			}
 
+			if (NVolMftMirrBad(vol))
+				continue;
 			fsck_err_found();
 			if (ntfs_fix_problem(vol, PR_MOUNT_MFT_MFTMIRR_MISMATCH, &pctx)) {
 				if (ntfs_mount_recover(vol, mrec, vol->mftmirr_lcn,
@@ -2209,8 +2235,9 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 						mrec2, repair_buf)) {
 				if (ntfs_mount_recover(vol, repair_buf, vol->mft_lcn,
 							FILE_MFT + i) ||
-						ntfs_mount_recover(vol, repair_buf,
-							vol->mftmirr_lcn, FILE_MFT + i)) {
+						(!NVolMftMirrBad(vol) &&
+						 ntfs_mount_recover(vol, repair_buf,
+							vol->mftmirr_lcn, FILE_MFT + i))) {
 					ntfs_log_perror("Error correcting $MFT/$MFTMirr record : %d", i);
 					goto io_error_exit;
 				}

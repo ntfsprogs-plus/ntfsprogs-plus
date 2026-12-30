@@ -1036,6 +1036,140 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(u32(record, field), 0x00120020)
         self.check_only(0)
 
+    def free_clusters(self, fixture, count, start=4096):
+        runs, size = fixture.data_stream(fixture.record(6))
+        bitmap = fixture.read_stream(runs, 0, size)
+        found = []
+        for lcn in range(start, fixture.nr_clusters - 1):
+            if bitmap[lcn // 8] & (1 << (lcn % 8)):
+                found = []
+                continue
+            found.append(lcn)
+            if len(found) == count:
+                return found[0]
+        raise AssertionError("no free fixture clusters")
+
+    def boot_mirror_lcns(self, fixture):
+        return [u64(fixture.read(pos, 512), 56) for pos in (0, IMAGE_SIZE - 512)]
+
+    def copy_mirror_record(self, fixture, number, lcn):
+        size = fixture.record_size
+        raw = fixture.read_stream(fixture.mft_runs, number * size, size)
+        fixture.write(lcn * fixture.cluster_size + number * size, raw)
+
+    def set_mirror_runs(self, fixture, runs):
+        record = fixture.record(1)
+        offset = fixture.attr(record)
+        pairs = self.mapping_pairs(runs)
+        pairs_offset = u16(record, offset + 32)
+        header = record[offset:offset + pairs_offset]
+        self.resize_fixture_attr(record, offset,
+                                 (pairs_offset + len(pairs) + 7) & ~7)
+        record[offset:offset + pairs_offset] = header
+        struct.pack_into("<I", record, offset + 4,
+                         (pairs_offset + len(pairs) + 7) & ~7)
+        clusters = sum(count for _, _, count in runs)
+        struct.pack_into("<Q", record, offset + 24, clusters - 1)
+        struct.pack_into("<Q", record, offset + 40, clusters * fixture.cluster_size)
+        record[offset + pairs_offset:offset + pairs_offset + len(pairs)] = pairs
+        fixture.write_record(1, record)
+
+    def check_mirror_repaired(self, fixture, lcn):
+        record = fixture.record(1)
+        size = 4 * fixture.record_size
+        clusters = size // fixture.cluster_size
+        self.assertEqual(fixture.runs(record, fixture.attr(record)),
+                         [(0, lcn, clusters)])
+        self.assertEqual(self.boot_mirror_lcns(fixture), [lcn, lcn])
+        self.assertEqual(fixture.read(lcn * fixture.cluster_size, size),
+                         fixture.read_stream(fixture.mft_runs, 0, size))
+        self.assertTrue(self.bitmap_cluster_used(fixture, lcn))
+
+    def test_mftmirr_boot_lcn_mismatch(self):
+        for case in ("boot", "moved"):
+            with self.subTest(case=case):
+                shutil.copyfile(self.pristine, self.image)
+                fixture = Image(self.image)
+                mirror = fixture.mirror_offset // fixture.cluster_size
+                spare = self.free_clusters(fixture, 1)
+                stale = fixture.read(spare * fixture.cluster_size, fixture.cluster_size)
+                if case == "boot":
+                    for pos in (0, IMAGE_SIZE - 512):
+                        fixture.write(pos + 56, struct.pack("<Q", spare))
+                    expected = mirror
+                else:
+                    fixture.write(spare * fixture.cluster_size,
+                                  fixture.read(fixture.mirror_offset,
+                                               fixture.cluster_size))
+                    self.set_mirror_runs(fixture, [(0, spare, 1)])
+                    self.copy_mirror_record(fixture, 1, spare)
+                    self.set_bitmap_clusters(fixture, (spare,))
+                    self.set_bitmap_clusters(fixture, (mirror,), used=False)
+                    expected = spare
+                output = self.check_only(4)
+                self.assertIn("$MFTMirr location differs", output)
+                self.check_result(command("ntfsck", "-a", self.image), 1)
+                fixture = Image(self.image)
+                self.check_mirror_repaired(fixture, expected)
+                if case == "boot":
+                    self.assertEqual(fixture.read(spare * fixture.cluster_size,
+                                                  fixture.cluster_size), stale)
+                self.check_only(0)
+
+    def test_bad_mftmirr_data_is_moved(self):
+        for case in ("fragmented", "resident", "missing"):
+            with self.subTest(case=case):
+                if case == "fragmented":
+                    with self.image.open("wb") as stream:
+                        stream.truncate(IMAGE_SIZE)
+                    self.check_result(command("mkntfs", "-F", "-Q", "-c", "1024",
+                                              self.image), 0)
+                else:
+                    shutil.copyfile(self.pristine, self.image)
+                fixture = Image(self.image)
+                cluster = fixture.cluster_size
+                mirror = fixture.mirror_offset // cluster
+                old = list(range(mirror, mirror + 4 * fixture.record_size // cluster))
+                if case == "fragmented":
+                    spare = self.free_clusters(fixture, 2)
+                    fixture.write(spare * cluster,
+                                  fixture.read(fixture.mirror_offset + 2 * cluster,
+                                               2 * cluster))
+                    self.set_mirror_runs(fixture, [(0, mirror, 2), (2, spare, 2)])
+                    self.set_bitmap_clusters(fixture, (spare, spare + 1))
+                    self.set_bitmap_clusters(fixture, old[2:], used=False)
+                    old = [mirror, mirror + 1, spare, spare + 1]
+                else:
+                    record = fixture.record(1)
+                    offset = fixture.attr(record)
+                    instance = u16(record, offset + 14)
+                    if case == "resident":
+                        self.resize_fixture_attr(record, offset, 32)
+                        struct.pack_into("<IIBBHHHIHBB", record, offset, 0x80, 32,
+                                         0, 0, 0x18, 0, instance, 8, 0x18, 0, 0)
+                    else:
+                        self.resize_fixture_attr(record, offset, 0)
+                    fixture.write_record(1, record)
+                    self.set_bitmap_clusters(fixture, old, used=False)
+                self.copy_mirror_record(fixture, 1, mirror)
+                stale = fixture.read(mirror * cluster, 4 * fixture.record_size)
+                output = self.check_only(4)
+                self.assertIn("$MFTMirr $DATA is missing, resident or not contiguous",
+                              output)
+                self.check_result(command("ntfsck", "-a", self.image), 1)
+                fixture = Image(self.image)
+                record = fixture.record(1)
+                lcn = fixture.runs(record, fixture.attr(record))[0][1]
+                self.check_mirror_repaired(fixture, lcn)
+                self.assertNotEqual(lcn, mirror)
+                for number in old:
+                    if not lcn <= number < lcn + len(old):
+                        self.assertFalse(self.bitmap_cluster_used(fixture, number))
+                if case != "fragmented":
+                    self.assertEqual(fixture.read(mirror * cluster,
+                                                  4 * fixture.record_size), stale)
+                self.check_only(0)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

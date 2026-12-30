@@ -188,7 +188,7 @@ int ntfs_mft_records_write(const ntfs_volume *vol, const MFT_REF mref,
 				vol->mft_record_size_bits);
 		return -1;
 	}
-	if (m < vol->mftmirr_size) {
+	if (m < vol->mftmirr_size && !NVolMftMirrBad(vol)) {
 		if (!vol->mftmirr_na) {
 			errno = EINVAL;
 			return -1;

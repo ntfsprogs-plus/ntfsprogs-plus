@@ -376,6 +376,12 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_LOGFILE_DATA_INVALID,
 		"$LogFile $DATA is missing, resident or in an attribute list. Recreate it as an empty journal",
 	},
+	{ PR_VOLUME_INFO_MISSING,
+		"$Volume has no volume information attribute. Recreate it as NTFS 3.1",
+	},
+	{ PR_VOLUME_VERSION_INVALID,
+		"$Volume has an invalid NTFS version. Set it to 3.1",
+	},
 	{ 0, },
 };
 

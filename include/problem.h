@@ -130,6 +130,8 @@ typedef enum {
 	PR_MFTMIRR_BOOT_LCN_MISMATCH,
 	PR_MFTMIRR_DATA_NOT_CONTIGUOUS,
 	PR_LOGFILE_DATA_INVALID,
+	PR_VOLUME_INFO_MISSING,
+	PR_VOLUME_VERSION_INVALID,
 } problem_code_t;
 
 typedef struct problem_context {

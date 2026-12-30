@@ -10380,6 +10380,29 @@ out:
 	return ret;
 }
 
+static BOOL ntfsck_sds_backup_entry_valid(const u8 *bbuf, s64 blen, s64 p,
+		const SDS_ENTRY *primary)
+{
+	const SDS_ENTRY *b = (const SDS_ENTRY *)(bbuf + p);
+	const SECURITY_DESCRIPTOR_RELATIVE *sd;
+	u32 length, descr_len;
+
+	if (blen < p + (s64)NTFSCK_SDS_HDR)
+		return FALSE;
+	length = le32_to_cpu(b->length);
+	if (b->length != primary->length || b->offset != primary->offset ||
+			b->security_id != primary->security_id ||
+			length < NTFSCK_SDS_HDR || p + length > blen)
+		return FALSE;
+	descr_len = length - NTFSCK_SDS_HDR;
+	sd = (const SECURITY_DESCRIPTOR_RELATIVE *)(bbuf + p + NTFSCK_SDS_HDR);
+	return descr_len >= sizeof(SECURITY_DESCRIPTOR_RELATIVE) &&
+		sd->revision == SECURITY_DESCRIPTOR_REVISION &&
+		ntfsck_security_descriptor_layout_valid(
+			(SECURITY_DESCRIPTOR_RELATIVE *)sd, descr_len) &&
+		ntfsck_security_hash(sd, descr_len) == b->hash;
+}
+
 /*
  * ntfsck_check_secure - deep cross-validation of $Secure ($SDS).
  *
@@ -10480,6 +10503,7 @@ static void ntfsck_check_secure(ntfs_inode *ni)
 			SII_INDEX_KEY siikey;
 			SDH_INDEX_KEY sdhkey;
 			BOOL primary_valid = FALSE;
+			problem_code_t code = PR_SECURE_SDS_ENTRY_CORRUPTED;
 
 			/* A zero-length entry marks the end of this block. */
 			if (!length && !le32_to_cpu(e->security_id))
@@ -10515,25 +10539,34 @@ static void ntfsck_check_secure(ntfs_inode *ni)
 				fsck_err_found();
 				ntfs_log_error("$Secure $SDS: descriptor at offset "
 						"%"PRId64" is invalid\n", base + p);
-				ntfs_fix_problem(vol,
-						PR_SECURE_SDS_ENTRY_CORRUPTED, &pctx);
+				code = PR_SECURE_SDS_ENTRY_CORRUPTED;
 			} else if (!ntfsck_security_descriptor_layout_valid(sd, descr_len)) {
 				fsck_err_found();
 				ntfs_log_error("$Secure $SDS: %s at offset %" PRId64 "\n",
 					       "descriptor structure invalid", base + p);
-				ntfs_fix_problem(vol,
-						PR_SECURE_SDS_DESCRIPTOR_MALFORMED,
-						&pctx);
+				code = PR_SECURE_SDS_DESCRIPTOR_MALFORMED;
 			} else if (ntfsck_security_hash(sd, descr_len) != e->hash) {
 				fsck_err_found();
 				ntfs_log_error("$Secure $SDS: hash mismatch at "
 						"offset %"PRId64" (id=%u)\n",
 						base + p,
 						le32_to_cpu(e->security_id));
-				ntfs_fix_problem(vol,
-						PR_SECURE_SDS_HASH_MISMATCH, &pctx);
+				code = PR_SECURE_SDS_HASH_MISMATCH;
 			} else {
 				primary_valid = TRUE;
+			}
+
+			if (!primary_valid) {
+				BOOL restore = ntfsck_sds_backup_entry_valid(bbuf,
+						blen, p, e);
+
+				if (ntfs_fix_problem(vol, code, &pctx) && restore &&
+						ntfs_attr_pwrite(na, base + p, length,
+							bbuf + p) == (s64)length) {
+					memcpy(pbuf + p, bbuf + p, length);
+					primary_valid = TRUE;
+					fsck_err_fixed();
+				}
 			}
 
 			/*

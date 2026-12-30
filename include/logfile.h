@@ -461,5 +461,6 @@ typedef struct {	/* Format since Win10 (40 bytes) */
 extern BOOL ntfs_check_logfile(ntfs_attr *log_na, RESTART_PAGE_HEADER **rp);
 extern BOOL ntfs_is_logfile_clean(ntfs_attr *log_na, RESTART_PAGE_HEADER *rp);
 extern int ntfs_empty_logfile(ntfs_attr *na);
+extern s64 ntfs_logfile_default_size(s64 volume_size);
 
 #endif /* defined _NTFS_LOGFILE_H */

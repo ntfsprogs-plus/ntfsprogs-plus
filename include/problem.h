@@ -172,6 +172,7 @@ typedef enum {
 	PR_FN_NAME_DUPLICATE,
 	PR_MFT_BITMAP_BIT_CLEAR,
 	PR_LOGFILE_V2_RESET,
+	PR_MFT_BITMAP_PADDING,
 } problem_code_t;
 
 typedef struct problem_context {

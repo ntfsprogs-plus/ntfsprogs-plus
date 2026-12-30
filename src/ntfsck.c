@@ -46,6 +46,7 @@
 #include "reparse.h"
 #include "collate.h"
 #include "fsck.h"
+#include "attrlist.h"
 
 #define RETURN_FS_NO_ERRORS (0)
 #define RETURN_FS_ERRORS_CORRECTED (1)
@@ -10975,6 +10976,76 @@ out:
 	return ret;
 }
 
+static s64 ntfsck_default_logfile_size(ntfs_volume *vol)
+{
+	s64 volume_size = vol->nr_clusters << vol->cluster_size_bits;
+	s64 size;
+
+	if (volume_size < 2048LL * 1024)
+		size = 256LL * 1024;
+	else if (volume_size < 4000000LL)
+		size = 512LL * 1024;
+	else if (volume_size <= 200LL * 1024 * 1024)
+		size = 2048LL * 1024;
+	else if (volume_size >= 12LL << 30)
+		size = 64LL << 20;
+	else
+		size = volume_size / 200;
+	return size;
+}
+
+static void ntfsck_check_logfile(ntfs_volume *vol)
+{
+	problem_context_t pctx = {0, };
+	ntfs_inode *ni;
+	ntfs_attr *na;
+	runlist *rl;
+	s64 size;
+
+	ni = ntfsck_open_inode(vol, FILE_LogFile);
+	if (!ni)
+		return;
+	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+	if (na ? NAttrNonResident(na) && !NInoAttrList(ni) : errno != ENOENT)
+		goto out;
+
+	size = ntfsck_default_logfile_size(vol);
+	if (na && NAttrNonResident(na) && na->data_size >= 256 << 10 &&
+			(u64)na->data_size <= MaxLogFileSize)
+		size = na->data_size;
+	size = (size + vol->cluster_size - 1) & ~(s64)(vol->cluster_size - 1);
+	ntfs_attr_close(na);
+	na = NULL;
+
+	ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, ni->mrec, NULL, NULL);
+	fsck_err_found();
+	if (!ntfs_fix_problem(vol, PR_LOGFILE_DATA_INVALID, &pctx))
+		goto out;
+	rl = ntfs_cluster_alloc(vol, 0, size >> vol->cluster_size_bits, -1,
+			DATA_ZONE);
+	if (!rl || ntfsck_replace_data_run(ni, rl, size))
+		goto out;
+	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+	if (!na)
+		goto out;
+	NVolClearLogFileEmpty(vol);
+	if (ntfs_empty_logfile(na) || ntfs_inode_sync(ni))
+		goto out;
+	for (rl = na->rl; rl->length; rl++)
+		ntfs_fsck_set_lcnbmp_range(vol, rl->lcn, rl->length, 0);
+	if (NInoAttrList(ni) && !ntfs_attrlist_need(ni)) {
+		ntfs_attr_close(na);
+		na = ntfs_attr_open(ni, AT_ATTRIBUTE_LIST, AT_UNNAMED, 0);
+		if (!na || ntfs_attr_rm(na))
+			goto out;
+	}
+	if (!NInoAttrList(ni) && !ntfs_inode_sync(ni))
+		fsck_err_fixed();
+out:
+	ntfs_attr_close(na);
+	ntfsck_close_inode(ni);
+}
+
 /*
  * ntfsck_check_mftmirr - restore $MFTMirr to its canonical size.
  *
@@ -11235,6 +11306,7 @@ static int ntfsck_check_system_files(ntfs_volume *vol)
 
 	/* Restore a truncated $UpCase collation table to its full size. */
 	ntfsck_check_upcase(vol);
+	ntfsck_check_logfile(vol);
 
 	progress_update(&prog, 1);
 

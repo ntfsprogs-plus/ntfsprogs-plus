@@ -373,6 +373,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_MFTMIRR_DATA_NOT_CONTIGUOUS,
 		"$MFTMirr $DATA is missing, resident or not contiguous. Move the mirror to new clusters",
 	},
+	{ PR_LOGFILE_DATA_INVALID,
+		"$LogFile $DATA is missing, resident or in an attribute list. Recreate it as an empty journal",
+	},
 	{ 0, },
 };
 

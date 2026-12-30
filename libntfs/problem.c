@@ -326,6 +326,12 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_BOOT_FILE_CLUSTER_ZERO_MISSING,
 		"$Boot $DATA does not map the boot sectors at cluster 0. Rebuild it",
 	},
+	{ PR_ATTRLIST_ENTRY_SEQNO_MISMATCH,
+		"Inode(@In): $ATTRIBUTE_LIST entry has a stale sequence number for its extent record. Correct it",
+	},
+	{ PR_ATTRLIST_ENTRY_EXTENT_INVALID,
+		"Inode(@In): $ATTRIBUTE_LIST entry names an extent record that does not belong to this file. Delete the entry",
+	},
 	{ 0, },
 };
 

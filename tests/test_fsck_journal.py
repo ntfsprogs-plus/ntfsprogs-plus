@@ -1712,6 +1712,42 @@ class JournalTests(unittest.TestCase):
                 self.assertEqual(fixtures.u16(self.image.record(base), 22), 0x3)
                 self.result(0, "-n")
 
+    def test_attribute_list_extent_reference_is_repaired(self):
+        payload = bytes(range(256)) * 16
+        for damage in ("stale", "foreign"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                source = self.directory / "extent-ref.bin"
+                source.write_bytes(payload)
+                run = fixtures.command("ntfscp", self.path, source, "/extent-ref.bin")
+                self.assertEqual(run.returncode, 0, (run.stdout + run.stderr).decode())
+                self.image = fixtures.Image(self.path)
+                base = self.image.find("extent-ref.bin")
+                extent = int(self.fixture_operation("--extent", self.path, base, "0x80"))
+                if damage == "stale":
+                    record = self.image.record(base)
+                    attr = self.image.attr(record, 0x20)
+                    offset = attr + fixtures.u16(record, attr + 20)
+                    end = offset + fixtures.u32(record, attr + 16)
+                    while offset < end:
+                        ref = fixtures.u64(record, offset + 16)
+                        if ref & ((1 << 48) - 1) == extent:
+                            struct.pack_into("<Q", record, offset + 16,
+                                             ref + (7 << 48))
+                        offset += fixtures.u16(record, offset + 4)
+                    self.image.write_record(base, record)
+                else:
+                    record = self.image.record(extent)
+                    struct.pack_into("<Q", record, 32, 0)
+                    self.image.write_record(extent, record)
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                run = fixtures.command("ntfscat", self.path, "/extent-ref.bin")
+                self.assertEqual(run.returncode, 0, run.stderr.decode())
+                if damage == "stale":
+                    self.assertEqual(run.stdout, payload)
+
     def test_data_extent_preserves_mft_directory_flag(self):
         source = self.directory / "extent-data.bin"
         source.write_bytes(b"extent data")

@@ -10436,6 +10436,7 @@ static int ntfsck_remove_index(ntfs_inode *parent_ni, ntfs_index_context *ictx,
 	key = &ie->key;
 	key_len = le16_to_cpu(ie->key_length);
 
+	ntfs_index_ctx_reinit(ictx);
 	if (ntfs_index_lookup(key, key_len, ictx)) {
 		ntfs_log_error("Failed to find index entry of inode(%"PRIu64").\n",
 				parent_ni->mft_no);

@@ -1773,7 +1773,7 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(run.stdout, payload)
 
     def test_extent_of_deleted_base_is_released(self):
-        for extent_bitmap in ("set", "clear"):
+        for extent_bitmap in ("set", "clear", "reused"):
             with self.subTest(extent_bitmap=extent_bitmap):
                 self.setUp()
                 source = self.directory / "gone.bin"
@@ -1785,10 +1785,14 @@ class JournalTests(unittest.TestCase):
                 extent = int(self.fixture_operation("--extent", self.path, base, "0x80"))
                 record = self.image.record(base)
                 struct.pack_into("<H", record, 22, fixtures.u16(record, 22) & ~1)
+                struct.pack_into("<H", record, 16, fixtures.u16(record, 16) + 1)
                 self.image.write_record(base, record)
                 self.clear_mft_bitmap_bit(base)
                 if extent_bitmap == "clear":
                     self.clear_mft_bitmap_bit(extent)
+                if extent_bitmap == "reused":
+                    reused = int(self.fixture_operation("--mkdir", self.path, 5, "reused"))
+                    self.assertEqual(reused, base)
                 self.result(4, "-n")
                 self.result(1)
                 self.result(0, "-n")

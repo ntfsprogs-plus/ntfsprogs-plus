@@ -1405,6 +1405,17 @@ class RepairTests(unittest.TestCase):
                 self.assertEqual(Image(self.image).stream(4), pristine)
                 self.check_only(0)
 
+    def test_si_sparse_flag_without_sparse_stream_is_cleared(self):
+        fixture, number = self.add_file("notsparse.bin", b"not sparse")
+        field = self.plant_si_flags(fixture, number, 0x220)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual(u32(Image(self.image).record(number), field), 0x20)
+        result = command("ntfscat", self.image, "/notsparse.bin")
+        self.check_result(result, 0)
+        self.assertEqual(result.stdout, b"not sparse")
+        self.check_only(0)
+
     def test_undocumented_si_flag_is_repaired(self):
         # 0x200000 is not a documented attribute and lies between documented
         # ones: it is still reported, and -a clears that bit alone.

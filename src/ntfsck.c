@@ -5920,6 +5920,37 @@ static int ntfsck_check_attr_list(ntfs_inode *ni)
  * otherwise valid extended attributes.
  */
 #define NTFSCK_EA_MAX_SIZE	(256 * 1024)
+static void ntfsck_check_si_sparse(ntfs_inode *ni)
+{
+	ntfs_attr_search_ctx *ctx;
+	problem_context_t pctx = {0, };
+	BOOL sparse = FALSE;
+
+	if (!(ni->flags & FILE_ATTR_SPARSE_FILE) ||
+			(ni->mrec->flags & MFT_RECORD_IS_DIRECTORY))
+		return;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		return;
+	while (!sparse && !ntfs_attr_lookup(AT_DATA, NULL, 0, CASE_SENSITIVE,
+				0, NULL, 0, ctx))
+		sparse = (ctx->attr->flags & ATTR_IS_SPARSE) ? TRUE : FALSE;
+	if (!sparse && errno != ENOENT)
+		sparse = TRUE;
+	ntfs_attr_put_search_ctx(ctx);
+	if (sparse)
+		return;
+	ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, ni->mrec, NULL,
+			NULL);
+	fsck_err_found();
+	if (ntfs_fix_problem(ni->vol, PR_SI_SPARSE_FLAG_UNUSED, &pctx)) {
+		ni->flags &= ~FILE_ATTR_SPARSE_FILE;
+		ntfs_inode_mark_dirty(ni);
+		NInoFileNameSetDirty(ni);
+		fsck_err_fixed();
+	}
+}
+
 static int ntfsck_write_ea_info(ntfs_inode *ni, EA_INFORMATION *eainfo,
 		BOOL exists)
 {
@@ -8323,6 +8354,7 @@ static int ntfsck_check_inode(ntfs_inode *ni, INDEX_ENTRY *ie,
 
 	/* validate extended attribute chain ($EA / $EA_INFORMATION) */
 	ntfsck_check_ea(ni);
+	ntfsck_check_si_sparse(ni);
 
 	/* validate reparse point ($REPARSE_POINT / $Extend/$Reparse) */
 	ntfsck_check_reparse(ni);
@@ -8513,6 +8545,7 @@ static int ntfsck_check_orphan_inode(ntfs_inode *parent_ni, ntfs_inode *ni)
 	 * is only caught on the next full run, so ntfsck never converges.
 	 */
 	ntfsck_check_ea(ni);
+	ntfsck_check_si_sparse(ni);
 	ntfsck_check_reparse(ni);
 	ntfsck_check_object_id(ni);
 	ntfsck_check_security_id(ni, parent_ni);

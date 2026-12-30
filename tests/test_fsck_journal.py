@@ -2309,6 +2309,20 @@ class JournalTests(unittest.TestCase):
                                    [("d", "Long File Name.txt", 1), ("d", "LONGFI~1.TXT", 2)],
                                    "has more than one DOS name")
 
+    def test_name_in_missing_directory_is_removed(self):
+        number, dirs = self.names_fixture([("a", "kept.txt", 0), ("b", "stray.txt", 0)])
+        record = self.image.record(number)
+        for offset, typ, _ in self.image.attrs(record):
+            value = offset + fixtures.u16(record, offset + 20)
+            if typ == 0x30 and fixtures.u64(record, value) & ((1 << 48) - 1) == dirs["b"]:
+                struct.pack_into("<Q", record, value, (1 << 48) | 1000)
+        self.image.write_record(number, record)
+        self.assertIn("points to a directory that does not exist", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(self.record_names(number), [(dirs["a"], "kept.txt", 0)])
+        self.assertEqual(fixtures.u16(self.image.record(number), 18), 1)
+
     def test_identical_dos_and_win32_names_are_merged(self):
         self.assert_names_repaired([("d", "SAME.TXT", 1), ("d", "SAME.TXU", 2, "SAME.TXT")],
                                    [("d", "SAME.TXT", 3)], "are identical")

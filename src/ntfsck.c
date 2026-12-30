@@ -9099,6 +9099,7 @@ struct ntfsck_order_walk {
 	u64 max_ib_bits;
 	int depth;
 	int leaf_depth;
+	BOOL incomplete;
 	BOOL collect_dups;
 	struct ntfs_list_head dups;
 };
@@ -9225,6 +9226,7 @@ static int ntfsck_check_subtree_order(struct ntfsck_order_walk *ow, VCN vcn)
 	if (!ib) {
 		ntfs_log_error("Failed to allocate ib buffer\n");
 		/* Verified as far as memory allows; never repair on OOM. */
+		ow->incomplete = TRUE;
 		return STATUS_OK;
 	}
 
@@ -9759,7 +9761,7 @@ check_order:
 		if (ow.visited && ow.prev_key) {
 			order_ret = ntfsck_check_entries_order(&ow, ir_buf,
 					ir_buf + ir_entries_len);
-			if (!order_ret && !is_i30 && bmp_na &&
+			if (!order_ret && !ow.incomplete && !is_i30 && bmp_na &&
 					memcmp(ow.visited, bmp_buf, bmp_len))
 				ntfsck_fix_view_index_bitmap(ni, bmp_na,
 						ow.visited, bmp_len);

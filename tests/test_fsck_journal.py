@@ -1748,6 +1748,54 @@ class JournalTests(unittest.TestCase):
                 if damage == "stale":
                     self.assertEqual(run.stdout, payload)
 
+    def object_id_file(self, name, guid):
+        source = self.directory / name
+        source.write_bytes(name.encode())
+        run = fixtures.command("ntfscp", self.path, source, "/" + name)
+        self.assertEqual(run.returncode, 0, (run.stdout + run.stderr).decode())
+        self.image = fixtures.Image(self.path)
+        number = self.image.find(name)
+        self.fixture_operation("--objid", self.path, number, guid.hex())
+        return number
+
+    def object_id(self, number):
+        record = self.image.record(number)
+        try:
+            offset = self.image.attr(record, 0x40)
+        except StopIteration:
+            return None
+        value = offset + fixtures.u16(record, offset + 20)
+        return bytes(record[value:value + 16])
+
+    def set_object_id(self, number, guid):
+        record = self.image.record(number)
+        offset = self.image.attr(record, 0x40)
+        value = offset + fixtures.u16(record, offset + 20)
+        record[value:value + 16] = guid
+        self.image.write_record(number, record)
+
+    def test_object_id_index_matches_files(self):
+        first, second = bytes(range(1, 17)), bytes(range(17, 33))
+        for damage in ("changed", "duplicate"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                a = self.object_id_file("objid-a.bin", first)
+                b = self.object_id_file("objid-b.bin", second)
+                self.result(0, "-n")
+                if damage == "changed":
+                    self.set_object_id(b, bytes(range(40, 56)))
+                else:
+                    self.set_object_id(b, first)
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                self.image = fixtures.Image(self.path)
+                self.assertEqual(self.object_id(a), first)
+                if damage == "changed":
+                    self.assertEqual(self.object_id(b), bytes(range(40, 56)))
+                else:
+                    self.assertIsNone(self.object_id(b))
+
     def test_data_extent_preserves_mft_directory_flag(self):
         source = self.directory / "extent-data.bin"
         source.write_bytes(b"extent data")

@@ -1651,14 +1651,16 @@ static BOOL ntfsck_rebuild_raw_attr_list(ntfs_volume *vol, u64 mft_no,
 		return FALSE;
 	m = ntfs_malloc(vol->mft_record_size);
 	e = ntfs_malloc(vol->mft_record_size);
-	w.items = ntfs_calloc(w.max * sizeof(*w.items));
-	if (!m || !e || !w.items)
+	if (!m || !e)
 		goto out;
 	if (ntfs_mft_record_read(vol, mft_no, m) ||
 			!ntfs_is_file_record(m->magic) ||
 			!(m->flags & MFT_RECORD_IN_USE) || m->base_mft_record ||
 			!ntfsck_walk_raw_record(vol, m,
 				ntfsck_find_raw_attr_list_cb, &al_off) || !al_off)
+		goto out;
+	w.items = ntfs_calloc(w.max * sizeof(*w.items));
+	if (!w.items)
 		goto out;
 
 	w.mref = MK_LE_MREF(mft_no, le16_to_cpu(m->sequence_number));

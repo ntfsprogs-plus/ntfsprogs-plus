@@ -168,6 +168,7 @@ typedef enum {
 	PR_SI_SPARSE_FLAG_UNUSED,
 	PR_BADCLUS_ADD,
 	PR_EXTEND_FILE_INDEX_MISSING,
+	PR_MFTMIRR_DATA_MISPLACED,
 } problem_code_t;
 
 typedef struct problem_context {

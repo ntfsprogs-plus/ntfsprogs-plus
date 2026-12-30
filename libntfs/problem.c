@@ -371,7 +371,7 @@ static struct ntfs_problem problem_table[] = {
 		"Boot sector $MFTMirr location differs from its data at cluster @Sd. Update the boot sector",
 	},
 	{ PR_MFTMIRR_DATA_NOT_CONTIGUOUS,
-		"$MFTMirr $DATA is missing, resident or not contiguous. Move the mirror to new clusters",
+		"$MFTMirr $DATA or the boot sector does not point to a usable mirror. Move the mirror to new clusters",
 	},
 	{ PR_LOGFILE_DATA_INVALID,
 		"$LogFile $DATA is missing, resident or in an attribute list. Recreate it as an empty journal",
@@ -494,6 +494,9 @@ static struct ntfs_problem problem_table[] = {
 	},
 	{ PR_EXTEND_FILE_INDEX_MISSING,
 		"Inode(@In): $Extend/@IN is missing a view index. Add it",
+	},
+	{ PR_MFTMIRR_DATA_MISPLACED,
+		"$MFTMirr $DATA does not describe the mirror at cluster @Sd. Point it there",
 	},
 	{ 0, },
 };

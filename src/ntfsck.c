@@ -12766,19 +12766,37 @@ static int ntfsck_replace_data_run(ntfs_inode *ni, runlist *rl, s64 size)
 	ntfs_volume *vol = ni->vol;
 	ntfs_attr_search_ctx *ctx;
 	ntfs_attr *na;
+	runlist *old;
 	s64 clusters = 0;
 	int i, ret = STATUS_ERROR;
 
 	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-	if (na) {
-		int err = ntfs_attr_rm(na);
-
-		ntfs_attr_close(na);
-		na = NULL;
-		if (err && ntfs_attr_exist(ni, AT_DATA, AT_UNNAMED, 0))
-			goto free_rl;
-	} else if (errno != ENOENT)
+	if (!na && errno != ENOENT)
 		goto free_rl;
+	if (na && NAttrNonResident(na) && !ntfs_attr_map_whole_runlist(na)) {
+		for (old = na->rl; old && old->length; old++)
+			if (old->lcn >= 0 && old->lcn < vol->nr_clusters &&
+					old->length <= vol->nr_clusters - old->lcn)
+				ntfs_fsck_set_lcnbmp_range(vol, old->lcn,
+						old->length, 0);
+	}
+	ntfs_attr_close(na);
+	na = NULL;
+
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		goto free_rl;
+	while (!ntfs_attr_lookup(AT_DATA, AT_UNNAMED, 0, CASE_SENSITIVE, 0,
+				NULL, 0, ctx)) {
+		if (ntfs_attr_record_rm(ctx) &&
+				ntfs_attr_exist(ni, AT_DATA, AT_UNNAMED, 0)) {
+			ntfs_attr_put_search_ctx(ctx);
+			goto free_rl;
+		}
+		ntfs_attr_reinit_search_ctx(ctx);
+	}
+	ntfs_attr_put_search_ctx(ctx);
+
 	if (ntfs_non_resident_attr_record_add(ni, AT_DATA, AT_UNNAMED, 0, 0,
 				8, const_cpu_to_le16(0)) < 0)
 		goto free_rl;
@@ -12849,48 +12867,171 @@ out:
 	return ret;
 }
 
-static int ntfsck_relocate_mftmirr(ntfs_volume *vol, s64 size)
+static LCN ntfsck_mftmirr_run_lcn(ntfs_volume *vol, s64 size)
 {
-	ntfs_inode *ni = vol->mftmirr_ni;
-	runlist *rl;
-	LCN lcn;
-	u8 *buf;
-	int ret = STATUS_ERROR;
+	ntfs_attr *na = vol->mftmirr_na;
 
+	if (!na || !NAttrNonResident(na) || ntfs_attr_map_runlist(na, 0) ||
+			!na->rl || na->rl[0].vcn || na->rl[0].lcn < 0 ||
+			na->rl[0].length > vol->nr_clusters - na->rl[0].lcn ||
+			(na->rl[0].length << vol->cluster_size_bits) < size)
+		return -1;
+	return na->rl[0].lcn;
+}
+
+static BOOL ntfsck_mftmirr_owned_elsewhere(ntfs_volume *vol, LCN lcn,
+		s64 clusters)
+{
+	ntfs_attr *na = vol->mftmirr_na;
+	runlist *rl;
+	u8 byte;
+	LCN c;
+
+	for (c = lcn; c < lcn + clusters; c++) {
+		byte = 0;
+		ntfs_fsck_or_alloc_lcnbmp(vol, c >> 3, 1, &byte);
+		if (!(byte & (1 << (c & 7))))
+			continue;
+		if (!na || !NAttrNonResident(na) ||
+				ntfs_attr_map_whole_runlist(na))
+			return TRUE;
+		for (rl = na->rl; rl->length; rl++)
+			if (rl->lcn >= 0 && c >= rl->lcn && c < rl->lcn + rl->length)
+				break;
+		if (!rl->length)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static BOOL ntfsck_mftmirr_copy_valid(ntfs_volume *vol, LCN lcn, s64 size,
+		const u8 *mft)
+{
+	u32 rs = vol->mft_record_size;
+	MFT_RECORD *m, *ref;
+	BOOL ret = FALSE;
+	u8 *buf;
+	int i;
+
+	if (lcn <= 0 || lcn >= vol->nr_clusters ||
+			(size >> vol->cluster_size_bits) > vol->nr_clusters - lcn)
+		return FALSE;
 	buf = ntfs_malloc(size);
 	if (!buf)
-		return ret;
-	if (ntfs_attr_pread(vol->mft_na, 0, size, buf) != size)
+		return FALSE;
+	if (ntfs_pread(vol->dev, lcn << vol->cluster_size_bits, size, buf) !=
+			size)
 		goto out;
-	rl = ntfs_cluster_alloc(vol, 0, size >> vol->cluster_size_bits, -1,
-			DATA_ZONE);
-	if (!rl)
-		goto out;
-	lcn = rl[0].lcn;
-	if ((rl[0].length << vol->cluster_size_bits) != size ||
-			ntfs_pwrite(vol->dev, lcn << vol->cluster_size_bits,
-				size, buf) != size) {
-		ntfs_cluster_free_from_rl(vol, rl);
-		free(rl);
-		goto out;
+	for (i = FILE_MFT; i <= FILE_Volume; i++) {
+		m = (MFT_RECORD *)(buf + i * rs);
+		ref = (MFT_RECORD *)(mft + i * rs);
+		if (!ntfs_is_file_record(m->magic) ||
+				ntfs_mst_post_read_fixup((NTFS_RECORD *)m, rs) ||
+				m->sequence_number != ref->sequence_number ||
+				(le16_to_cpu(m->usa_ofs) >= 0x30 &&
+				 le32_to_cpu(m->mft_record_number) != (u32)i))
+			goto out;
 	}
-
-	ntfs_attr_close(vol->mftmirr_na);
-	vol->mftmirr_na = NULL;
-	if (ntfsck_replace_data_run(ni, rl, size))
-		goto out;
-	vol->mftmirr_na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-	if (!vol->mftmirr_na)
-		goto out;
-	vol->mftmirr_lcn = lcn;
-	vol->mftmirr_size = size >> vol->mft_record_size_bits;
-	NVolClearMftMirrBad(vol);
-	if (ntfs_inode_sync(ni) || ntfsck_write_boot_mftmirr_lcn(vol, lcn))
-		goto out;
-	ret = STATUS_OK;
+	ret = TRUE;
 out:
 	free(buf);
 	return ret;
+}
+
+static int ntfsck_place_mftmirr(ntfs_volume *vol, s64 size, const u8 *mft,
+		LCN run_lcn, LCN boot_lcn, LCN target)
+{
+	ntfs_inode *ni = vol->mftmirr_ni;
+	s64 clusters = size >> vol->cluster_size_bits;
+	BOOL allocated = target < 0;
+	runlist *rl = NULL;
+
+	if (allocated) {
+		rl = ntfs_cluster_alloc(vol, 0, clusters, -1, DATA_ZONE);
+		if (!rl)
+			return STATUS_ERROR;
+		target = rl[0].lcn;
+		if (rl[0].length != clusters) {
+			ntfs_cluster_free_from_rl(vol, rl);
+			free(rl);
+			return STATUS_ERROR;
+		}
+	} else if (target != run_lcn) {
+		rl = ntfs_calloc(2 * sizeof(runlist_element));
+		if (!rl)
+			return STATUS_ERROR;
+		rl[0].lcn = target;
+		rl[0].length = clusters;
+		rl[1].vcn = clusters;
+		rl[1].lcn = LCN_ENOENT;
+	}
+
+	if (ntfs_pwrite(vol->dev, target << vol->cluster_size_bits, size,
+				mft) != size) {
+		free(rl);
+		return STATUS_ERROR;
+	}
+	if (rl) {
+		ntfs_attr_close(vol->mftmirr_na);
+		vol->mftmirr_na = NULL;
+		if (ntfsck_replace_data_run(ni, rl, size))
+			return STATUS_ERROR;
+		vol->mftmirr_na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+		if (!vol->mftmirr_na)
+			return STATUS_ERROR;
+		if (!allocated) {
+			if (ntfs_bitmap_set_run(vol->lcnbmp_na, target, clusters))
+				return STATUS_ERROR;
+			ntfs_fsck_set_lcnbmp_range(vol, target, clusters, 1);
+		}
+	}
+	vol->mftmirr_lcn = target;
+	vol->mftmirr_size = size >> vol->mft_record_size_bits;
+	NVolClearMftMirrBad(vol);
+	if (ntfs_inode_sync(ni))
+		return STATUS_ERROR;
+	if (boot_lcn != target && ntfsck_write_boot_mftmirr_lcn(vol, target))
+		return STATUS_ERROR;
+	return STATUS_OK;
+}
+
+static void ntfsck_fix_mftmirr_location(ntfs_volume *vol, s64 size,
+		problem_context_t *pctx)
+{
+	problem_code_t code = PR_MFTMIRR_DATA_NOT_CONTIGUOUS;
+	NTFS_BOOT_SECTOR *bs;
+	LCN run_lcn, boot_lcn, target = -1;
+	u8 *mft;
+
+	mft = ntfs_malloc(size);
+	bs = ntfs_malloc(vol->sector_size);
+	if (!mft || !bs ||
+			ntfs_attr_pread(vol->mft_na, 0, size, mft) != size ||
+			ntfs_pread(vol->dev, 0, vol->sector_size, bs) !=
+			vol->sector_size)
+		goto out;
+	boot_lcn = sle64_to_cpu(bs->mftmirr_lcn);
+	run_lcn = ntfsck_mftmirr_run_lcn(vol, size);
+
+	if (run_lcn >= 0 && ntfsck_mftmirr_copy_valid(vol, run_lcn, size, mft)) {
+		target = run_lcn;
+		code = PR_MFTMIRR_BOOT_LCN_MISMATCH;
+	} else if (ntfsck_mftmirr_copy_valid(vol, boot_lcn, size, mft) &&
+			!ntfsck_mftmirr_owned_elsewhere(vol, boot_lcn,
+				size >> vol->cluster_size_bits)) {
+		target = boot_lcn;
+		code = PR_MFTMIRR_DATA_MISPLACED;
+	}
+
+	pctx->dsize = target;
+	fsck_err_found();
+	if (ntfs_fix_problem(vol, code, pctx) &&
+			!ntfsck_place_mftmirr(vol, size, mft, run_lcn, boot_lcn,
+				target))
+		fsck_err_fixed();
+out:
+	free(bs);
+	free(mft);
 }
 
 static s64 ntfsck_default_logfile_size(ntfs_volume *vol)
@@ -12983,36 +13124,15 @@ static void ntfsck_check_mftmirr(ntfs_volume *vol)
 	int mirr_size = ntfsck_expected_mftmirr_size(vol);
 	s64 expected = (s64)mirr_size << vol->mft_record_size_bits;
 	problem_context_t pctx = {0, };
-	NTFS_BOOT_SECTOR *bs;
 	u8 *buf;
-	LCN boot_lcn;
 
 	ntfs_init_problem_ctx(&pctx, vol->mftmirr_ni, na, NULL, NULL,
 			vol->mftmirr_ni->mrec, NULL, NULL);
 	if (NVolMftMirrBad(vol)) {
-		fsck_err_found();
-		if (ntfs_fix_problem(vol, PR_MFTMIRR_DATA_NOT_CONTIGUOUS, &pctx) &&
-				!ntfsck_relocate_mftmirr(vol, expected))
-			fsck_err_fixed();
-		return;
-	}
-
-	bs = ntfs_malloc(vol->sector_size);
-	if (!bs)
-		return;
-	if (ntfs_pread(vol->dev, 0, vol->sector_size, bs) != vol->sector_size) {
-		free(bs);
-		return;
-	}
-	boot_lcn = sle64_to_cpu(bs->mftmirr_lcn);
-	free(bs);
-	if (boot_lcn != vol->mftmirr_lcn) {
-		pctx.dsize = vol->mftmirr_lcn;
-		fsck_err_found();
-		if (ntfs_fix_problem(vol, PR_MFTMIRR_BOOT_LCN_MISMATCH, &pctx) &&
-				!ntfsck_write_boot_mftmirr_lcn(vol,
-					vol->mftmirr_lcn))
-			fsck_err_fixed();
+		ntfsck_fix_mftmirr_location(vol, expected, &pctx);
+		na = vol->mftmirr_na;
+		if (NVolMftMirrBad(vol))
+			return;
 	}
 
 	if (na->data_size == expected && na->initialized_size == expected)

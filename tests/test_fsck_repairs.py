@@ -1626,7 +1626,7 @@ class RepairTests(unittest.TestCase):
                 self.check_only(0)
 
     def test_bad_mftmirr_data_is_moved(self):
-        for case in ("fragmented", "resident", "missing"):
+        for case in ("fragmented", "resident", "missing", "wiped"):
             with self.subTest(case=case):
                 if case == "fragmented":
                     with self.image.open("wb") as stream:
@@ -1661,23 +1661,46 @@ class RepairTests(unittest.TestCase):
                     fixture.write_record(1, record)
                     self.set_bitmap_clusters(fixture, old, used=False)
                 self.copy_mirror_record(fixture, 1, mirror)
-                stale = fixture.read(mirror * cluster, 4 * fixture.record_size)
+                if case == "wiped":
+                    fixture.write(mirror * cluster, bytes(4 * fixture.record_size))
                 output = self.check_only(4)
-                self.assertIn("$MFTMirr $DATA is missing, resident or not contiguous",
-                              output)
+                if case == "wiped":
+                    self.assertIn("does not point to a usable mirror", output)
+                else:
+                    self.assertIn("$MFTMirr $DATA does not describe the mirror", output)
                 self.check_result(command("ntfsck", "-a", self.image), 1)
                 fixture = Image(self.image)
                 record = fixture.record(1)
                 lcn = fixture.runs(record, fixture.attr(record))[0][1]
                 self.check_mirror_repaired(fixture, lcn)
-                self.assertNotEqual(lcn, mirror)
+                if case == "wiped":
+                    self.assertNotEqual(lcn, mirror)
+                else:
+                    self.assertEqual(lcn, mirror)
                 for number in old:
                     if not lcn <= number < lcn + len(old):
                         self.assertFalse(self.bitmap_cluster_used(fixture, number))
-                if case != "fragmented":
-                    self.assertEqual(fixture.read(mirror * cluster,
-                                                  4 * fixture.record_size), stale)
                 self.check_only(0)
+
+    def test_mftmirr_run_on_user_file(self):
+        contents = bytes(range(256)) * 32
+        fixture, number = self.add_file("victim.bin", contents)
+        record = fixture.record(number)
+        victim = fixture.runs(record, fixture.attr(record))[0][1]
+        mirror = fixture.mirror_offset // fixture.cluster_size
+        self.set_mirror_runs(fixture, [(0, victim, 1)])
+        self.copy_mirror_record(fixture, 1, mirror)
+        output = self.check_only(4)
+        self.assertIn("$MFTMirr $DATA does not describe the mirror", output)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        result = command("ntfscat", self.image, "/victim.bin")
+        self.check_result(result, 0)
+        self.assertEqual(result.stdout, contents)
+        fixture = Image(self.image)
+        self.check_mirror_repaired(fixture, mirror)
+        record = fixture.record(number)
+        self.assertEqual(fixture.runs(record, fixture.attr(record))[0][1], victim)
+        self.check_only(0)
 
     def test_logfile_data_resident_or_missing(self):
         for case in ("resident", "missing"):

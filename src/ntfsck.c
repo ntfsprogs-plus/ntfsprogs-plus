@@ -150,6 +150,7 @@ static BOOL opt_salvage;
  * repaired volume.
  */
 static BOOL opt_force;
+static BOOL opt_reset_log;
 
 struct dir {
 	struct ntfs_list_head list;
@@ -399,6 +400,8 @@ static void usage(int error)
 		"-S, --salvage		aggressive salvage (may discard unrecoverable data)\n"
 		"-f, --force		repair even if Windows is hibernated on the volume\n"
 		"			(the hibernation image is discarded)\n"
+		"    --reset-log		reset a $LogFile that cannot be replayed\n"
+		"			(its unreplayed changes are lost)\n"
 		"-D, --scratch-dir DIR	back the cluster bitmap with a scratch file under DIR\n"
 		"			(use a filesystem other than the volume being checked)\n"
 		"-v, --verbose		verbose\n"
@@ -429,6 +432,7 @@ static const struct option opts[] = {
 	{"quiet",		no_argument,		NULL,	'q' },
 	{"salvage",		no_argument,		NULL,	'S' },
 	{"force",		no_argument,		NULL,	'f' },
+	{"reset-log",		no_argument,		NULL,	'L' },
 	{"scratch-dir",		required_argument,	NULL,	'D' },
 	{"verbose",		no_argument,		NULL,	'v' },
 	{"version",		no_argument,		NULL,	'V' },
@@ -9555,6 +9559,21 @@ out:
 	return ret;
 }
 
+static int ntfsck_reopen_rw(struct ntfs_device *dev, ntfs_volume *vol)
+{
+	if (!NVolReadOnly(vol))
+		return STATUS_OK;
+	if (dev->d_ops->close(dev))
+		return STATUS_ERROR;
+	NDevClearReadOnly(dev);
+	if ((dev->d_ops->open)(dev, O_RDWR)) {
+		NDevSetReadOnly(dev);
+		return STATUS_ERROR;
+	}
+	NVolClearReadOnly(vol);
+	return STATUS_OK;
+}
+
 /* Replay before a full fsck mount can normalize any metadata. */
 static int ntfsck_replay_log(const char *path)
 {
@@ -9609,10 +9628,6 @@ static int ntfsck_replay_log(const char *path)
 	if (!ret)
 		goto out;
 	fsck_err_found();
-	if (ret < 0) {
-		ntfs_log_error("Journal preserved; stopping before the filesystem scan.\n");
-		goto out;
-	}
 	NVolSetFsck(probe);
 	if (option.flags & NTFS_MNT_FS_AUTO_REPAIR)
 		NVolSetFsAutoRepair(probe);
@@ -9622,23 +9637,34 @@ static int ntfsck_replay_log(const char *path)
 		NVolSetFsAskRepair(probe);
 	if (option.flags & NTFS_MNT_FS_NO_REPAIR)
 		NVolSetFsNoRepair(probe);
+	if (ret < 0) {
+		if (opt_reset_log || NVolFsAskRepair(probe)) {
+			ntfs_log_error("$LogFile cannot be replayed. Reset it; "
+					"its unreplayed changes are lost. Fix it? ");
+			if ((opt_reset_log && !NVolFsAskRepair(probe)) ||
+					ntfs_ask_repair(probe)) {
+				ret = ntfsck_reopen_rw(dev, probe);
+				if (!ret)
+					ret = ntfs_logfile_reset(probe);
+				if (!ret) {
+					fsck_err_fixed();
+					goto out;
+				}
+				ntfs_log_perror("Failed to reset $LogFile");
+			}
+		}
+		ntfs_log_error("Journal preserved; stopping before the filesystem scan.\n");
+		ret = STATUS_ERROR;
+		goto out;
+	}
 	ntfs_log_error("Replay the journal before scanning the filesystem. Fix it? ");
 	if (!ntfs_ask_repair(probe)) {
 		ret = STATUS_ERROR;
 		goto out;
 	}
-	if (NVolReadOnly(probe)) {
-		if (dev->d_ops->close(dev)) {
-			ret = STATUS_ERROR;
-			goto out;
-		}
-		NDevClearReadOnly(dev);
-		if ((dev->d_ops->open)(dev, O_RDWR)) {
-			NDevSetReadOnly(dev);
-			ret = STATUS_ERROR;
-			goto out;
-		}
-		NVolClearReadOnly(probe);
+	if (ntfsck_reopen_rw(dev, probe)) {
+		ret = STATUS_ERROR;
+		goto out;
 	}
 	ret = ntfs_journal_replay_commit(replay);
 	if (!ret)
@@ -13184,6 +13210,9 @@ conflict_option:
 			break;
 		case 'f':
 			opt_force = TRUE;
+			break;
+		case 'L':
+			opt_reset_log = TRUE;
 			break;
 		case 'D':
 			/* Consumed by libntfs ntfs_fsck_mount() via getenv(). */

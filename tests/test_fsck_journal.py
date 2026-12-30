@@ -1094,6 +1094,18 @@ class JournalTests(unittest.TestCase):
         self.assertIn("stopping before", self.result(4))
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).digest(), before)
 
+    def test_reset_log_option_resets_unreplayable_journal(self):
+        journal, _, page, _ = self.sizes_fixture()
+        payload = bytearray(self.image.read_stream(journal.runs, page * PAGE, PAGE))
+        struct.pack_into("<H", payload, 112, 0x26)
+        journal.write_page(page, payload)
+        run = fixtures.command("ntfsck", "-a", "--reset-log", self.path)
+        output = (run.stdout + run.stderr).decode(errors="replace")
+        self.assertIn(run.returncode, (0, 1), output)
+        self.assertNotIn("stopping before", output)
+        self.assertIn("Scan mft", output)
+        self.result(0, "-n")
+
     def test_relative_data_opcodes_are_ignored_in_redo_and_undo(self):
         for opcode in (0x23, 0x24):
             for undo in (False, True):

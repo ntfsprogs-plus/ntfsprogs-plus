@@ -2172,6 +2172,26 @@ class JournalTests(unittest.TestCase):
         self.assert_names_repaired([("d", "SAME.TXT", 1), ("d", "SAME.TXU", 2, "SAME.TXT")],
                                    [("d", "SAME.TXT", 3)], "are identical")
 
+    def test_identical_names_with_one_index_entry_are_merged(self):
+        for kept in ("win32", "dos"):
+            with self.subTest(kept=kept):
+                self.setUp()
+                number, dirs = self.names_fixture([("d", "SAME.TXT", 1), ("d", "SAME.TXU", 2)])
+                parent = dirs["d"]
+                self.fixture_operation("--unindex", self.path, number, parent,
+                                       "SAME.TXU" if kept == "win32" else "SAME.TXT")
+                self.fixture_operation("--setns", self.path, number, parent, "SAME.TXU", 2,
+                                       "SAME.TXT")
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                expected = [(parent, "SAME.TXT", 3)]
+                self.assertEqual(self.record_names(number), expected)
+                self.assertEqual(self.index_names(parent, number), expected)
+                self.assertEqual(fixtures.u16(self.image.record(number), 18), 1)
+                self.fixture_operation("--delete", self.path, number, parent, "SAME.TXT")
+                self.result(0, "-n")
+
     def test_nameless_orphan_gets_posix_name(self):
         parent = int(self.fixture_operation("--mkdir", self.path, 5, "d"))
         number = int(self.fixture_operation("--mkfile", self.path, parent, "lost.bin"))

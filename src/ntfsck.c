@@ -1737,8 +1737,17 @@ out:
 
 struct ntfsck_fn_walk {
 	u32 bad_fn_off, bad_fn_len;	/* first structurally corrupt $FN */
-	BOOL has_al;			/* an $ATTRIBUTE_LIST is present */
 };
+
+static BOOL ntfsck_name_has_nul(const ntfschar *name, u32 len)
+{
+	u32 i;
+
+	for (i = 0; i < len; i++)
+		if (!name[i])
+			return TRUE;
+	return FALSE;
+}
 
 static BOOL ntfsck_fn_walk_cb(ATTR_RECORD *a, u32 offset, void *priv)
 {
@@ -1746,10 +1755,6 @@ static BOOL ntfsck_fn_walk_cb(ATTR_RECORD *a, u32 offset, void *priv)
 	u32 vlen = le32_to_cpu(a->value_length);
 	FILE_NAME_ATTR *fn;
 
-	if (a->type == AT_ATTRIBUTE_LIST) {
-		w->has_al = TRUE;
-		return TRUE;
-	}
 	if (a->type != AT_FILE_NAME || w->bad_fn_off)
 		return TRUE;
 
@@ -1761,7 +1766,9 @@ static BOOL ntfsck_fn_walk_cb(ATTR_RECORD *a, u32 offset, void *priv)
 		fn = (FILE_NAME_ATTR *)((u8 *)a + le16_to_cpu(a->value_offset));
 		if (fn->file_name_length &&
 				fn->file_name_length * sizeof(ntfschar) +
-				offsetof(FILE_NAME_ATTR, file_name) <= vlen)
+				offsetof(FILE_NAME_ATTR, file_name) <= vlen &&
+				!ntfsck_name_has_nul(fn->file_name,
+					fn->file_name_length))
 			return TRUE;	/* well-formed name */
 	}
 	w->bad_fn_off = offset;
@@ -1777,9 +1784,7 @@ static BOOL ntfsck_fn_walk_cb(ATTR_RECORD *a, u32 offset, void *priv)
  * the file and every intact hard-link or DOS name with it. chkdsk instead
  * drops only the bad name, so remove just the corrupt $FILE_NAME (adjusting
  * the hard-link count) and let the open be retried; the directory walk then
- * prunes the matching index entry. A record carrying an attribute list also
- * has a list entry for the name, and re-pointing that is out of scope here,
- * so such records are left to the existing path.
+ * prunes the matching index entry.
  */
 static BOOL ntfsck_remove_corrupt_file_name(ntfs_volume *vol, u64 mft_no)
 {
@@ -1807,7 +1812,7 @@ static BOOL ntfsck_remove_corrupt_file_name(ntfs_volume *vol, u64 mft_no)
 		goto out;
 
 	a = ntfsck_walk_raw_record(vol, m, ntfsck_fn_walk_cb, &w);
-	if (!a || !w.bad_fn_off || w.has_al)
+	if (!a || !w.bad_fn_off)
 		goto out;
 
 	pctx.inum = mft_no;
@@ -1828,7 +1833,7 @@ static BOOL ntfsck_remove_corrupt_file_name(ntfs_volume *vol, u64 mft_no)
 
 		memset(&w, 0, sizeof(w));
 		a = ntfsck_walk_raw_record(vol, m, ntfsck_fn_walk_cb, &w);
-	} while (a && w.bad_fn_off && !w.has_al);
+	} while (a && w.bad_fn_off);
 
 	if (ntfs_mft_record_write(vol, mft_no, m))
 		goto out;

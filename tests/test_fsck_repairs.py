@@ -480,6 +480,28 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"order payload")
         self.check_only(0)
 
+    def test_attribute_name_with_nul_is_deleted(self):
+        fixture, number = self.add_file("stream.bin", b"main data")
+        source = self.directory / "input.bin"
+        source.write_bytes(b"stream data")
+        self.check_result(command("ntfscp", "-N", "ab", self.image, source,
+                                  "/stream.bin"), 0)
+        fixture = Image(self.image)
+        record = fixture.record(number)
+        offset = fixture.attr(record, 0x80, "ab")
+        name = offset + u16(record, offset + 10)
+        record[name + 2:name + 4] = b"\0\0"
+        fixture.write_record(number, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        record = Image(self.image).record(number)
+        self.assertEqual([(typ, name) for _, typ, name in Image.attrs(record)],
+                         [(0x10, ""), (0x30, ""), (0x50, ""), (0x80, "")])
+        result = command("ntfscat", self.image, "/stream.bin")
+        self.check_result(result, 0)
+        self.assertEqual(result.stdout, b"main data")
+        self.check_only(0)
+
     def test_missing_directory_index_bitmap_is_recreated(self):
         fixture, _ = self.add_file("kept.bin", b"kept")
         record = fixture.record(5)

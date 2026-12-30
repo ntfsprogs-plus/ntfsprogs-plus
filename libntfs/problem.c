@@ -477,6 +477,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_MFT_ATTR_ORDER,
 		"Inode(@In:@At): attribute records are out of order. Sort them",
 	},
+	{ PR_ATTR_NAME_NUL,
+		"Inode(@In:@At): attribute name contains a NUL character. Delete the attribute",
+	},
 	{ 0, },
 };
 

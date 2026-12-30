@@ -494,6 +494,7 @@ static int ntfsck_validate_system_file(ntfs_inode *ni);
 static int ntfsck_check_inode_non_resident(ntfs_inode *ni, int set_bit);
 static void ntfsck_check_mft_records(ntfs_volume *vol);
 static int ntfsck_check_mft_record_unused(ntfs_volume *vol, s64 mft_num);
+static void ntfsck_clear_freed_record_flags(ntfs_volume *vol);
 static void ntfsck_delete_orphaned_mft(ntfs_volume *vol, u64 mft_no);
 static int ntfsck_update_runlist(ntfs_attr *na, s64 new_size, ntfs_attr_search_ctx *actx);
 static int ntfsck_check_attr_runlist(ntfs_attr *na, struct rl_size *rls,
@@ -508,7 +509,9 @@ static BOOL ntfsck_remove_corrupt_file_name(ntfs_volume *vol, u64 mft_no);
 #define ntfsck_delete_mft	ntfsck_delete_orphaned_mft
 
 static BOOL ntfsck_repair_raw_attr_list_refs(ntfs_volume *vol, u64 mft_no);
-static BOOL ntfsck_rebuild_raw_attr_list(ntfs_volume *vol, u64 mft_no);
+enum { NTFSCK_AL_RESIDENT, NTFSCK_AL_SEED, NTFSCK_AL_NONRESIDENT };
+static BOOL ntfsck_rebuild_raw_attr_list(ntfs_volume *vol, u64 mft_no,
+		int mode);
 static int ntfsck_rebuild_attr_list(ntfs_inode *ni);
 
 static ntfs_inode *ntfsck_open_inode(ntfs_volume *vol, u64 mft_no)
@@ -524,7 +527,8 @@ static ntfs_inode *ntfsck_open_inode(ntfs_volume *vol, u64 mft_no)
 			ni = ntfs_inode_open(vol, mft_no);
 		if (!ni && ntfsck_repair_raw_attr_list_refs(vol, mft_no))
 			ni = ntfs_inode_open(vol, mft_no);
-		if (!ni && ntfsck_rebuild_raw_attr_list(vol, mft_no))
+		if (!ni && ntfsck_rebuild_raw_attr_list(vol, mft_no,
+					NTFSCK_AL_RESIDENT))
 			ni = ntfs_inode_open(vol, mft_no);
 	}
 	return ni;
@@ -1502,6 +1506,8 @@ struct ntfsck_al_walk {
 	int n;
 	int max;
 	leMFT_REF mref;
+	ntfs_volume *vol;
+	BOOL seed;
 	BOOL failed;
 };
 
@@ -1525,6 +1531,18 @@ static BOOL ntfsck_al_collect_cb(ATTR_RECORD *a, u32 offset, void *priv)
 		}
 		w->items = tmp;
 		w->max *= 2;
+	}
+	if (w->seed && a->non_resident) {
+		runlist *part_rl;
+		runlist *rl = ntfs_decompress_cluster_run(w->vol, a, NULL, &part_rl);
+		int i;
+
+		for (i = 0; rl && rl[i].length; i++)
+			if (rl[i].lcn > (LCN)LCN_HOLE &&
+					rl[i].lcn + rl[i].length <= w->vol->nr_clusters)
+				ntfs_fsck_set_alloc_lcnbmp_range(w->vol,
+						rl[i].lcn, rl[i].length);
+		free(rl);
 	}
 	it = &w->items[w->n++];
 	it->type = a->type;
@@ -1557,9 +1575,66 @@ static int ntfsck_al_item_cmp(const void *x, const void *y)
 	return va < vb ? -1 : va > vb;
 }
 
-static BOOL ntfsck_rebuild_raw_attr_list(ntfs_volume *vol, u64 mft_no)
+static BOOL ntfsck_write_nonresident_attr_list(ntfs_volume *vol, u64 mft_no,
+		MFT_RECORD *m, ATTR_RECORD *a, u8 *list, u32 list_len)
 {
-	struct ntfsck_al_walk w = { NULL, 0, 512, 0 };
+	problem_context_t pctx = {0, };
+	runlist *rl = NULL;
+	u8 *buf = NULL;
+	s64 n = (list_len + vol->cluster_size - 1) >> vol->cluster_size_bits;
+	u32 alen = le32_to_cpu(a->length), mpo = le16_to_cpu(a->mapping_pairs_offset);
+	int mp_size, i;
+	s64 vcn = 0;
+	BOOL ok = FALSE;
+
+	if (!n || mpo >= alen)
+		return FALSE;
+	pctx.inum = mft_no;
+	fsck_err_found();
+	if (!ntfs_fix_problem(vol, PR_ATTRLIST_REBUILD, &pctx))
+		return FALSE;
+	rl = ntfs_cluster_alloc(vol, 0, n, -1, DATA_ZONE);
+	if (!rl)
+		return FALSE;
+	mp_size = ntfs_get_size_for_mapping_pairs(vol, rl, 0, INT_MAX);
+	buf = ntfs_calloc(n << vol->cluster_size_bits);
+	if (mp_size <= 0 || mpo + (u32)mp_size > alen || !buf)
+		goto out;
+	memcpy(buf, list, list_len);
+	for (i = 0; rl[i].length; i++) {
+		if (ntfs_cluster_write(vol, rl[i].lcn, rl[i].length,
+					buf + (vcn << vol->cluster_size_bits)) !=
+				rl[i].length)
+			goto out;
+		vcn += rl[i].length;
+	}
+	memset((u8 *)a + mpo, 0, alen - mpo);
+	if (ntfs_mapping_pairs_build(vol, (u8 *)a + mpo, alen - mpo, rl, 0, NULL))
+		goto out;
+	a->lowest_vcn = const_cpu_to_sle64(0);
+	a->highest_vcn = cpu_to_sle64(n - 1);
+	a->allocated_size = cpu_to_sle64(n << vol->cluster_size_bits);
+	a->data_size = cpu_to_sle64(list_len);
+	a->initialized_size = cpu_to_sle64(list_len);
+	ok = !ntfs_mft_record_write(vol, mft_no, m);
+	if (ok) {
+		for (i = 0; rl[i].length; i++)
+			ntfs_fsck_set_lcnbmp_range(vol, rl[i].lcn, rl[i].length, 0);
+		fsck_err_fixed();
+	}
+out:
+	if (!ok)
+		ntfs_cluster_free_from_rl(vol, rl);
+	free(rl);
+	free(buf);
+	return ok;
+}
+
+static BOOL ntfsck_rebuild_raw_attr_list(ntfs_volume *vol, u64 mft_no,
+		int mode)
+{
+	struct ntfsck_al_walk w = { NULL, 0, 512, 0, vol,
+		mode != NTFSCK_AL_RESIDENT };
 	problem_context_t pctx = {0, };
 	MFT_RECORD *m = NULL, *e = NULL;
 	ATTR_RECORD *a;
@@ -1613,6 +1688,8 @@ static BOOL ntfsck_rebuild_raw_attr_list(ntfs_volume *vol, u64 mft_no)
 			goto out;
 	}
 
+	if (mode == NTFSCK_AL_SEED)
+		goto out;
 	ntfsck_al_sort_vol = vol;
 	qsort(w.items, w.n, sizeof(*w.items), ntfsck_al_item_cmp);
 	for (i = 0; i < w.n; i++)
@@ -1646,8 +1723,12 @@ static BOOL ntfsck_rebuild_raw_attr_list(ntfs_volume *vol, u64 mft_no)
 		goto out;
 	new_alen = (offsetof(ATTR_RECORD, resident_end) + list_len + 7) & ~7;
 	biu = le32_to_cpu(m->bytes_in_use);
-	if (biu - old_alen + new_alen > le32_to_cpu(m->bytes_allocated))
+	if (biu - old_alen + new_alen > le32_to_cpu(m->bytes_allocated)) {
+		if (mode == NTFSCK_AL_NONRESIDENT && a->non_resident)
+			ok = ntfsck_write_nonresident_attr_list(vol, mft_no, m,
+					a, list, list_len);
 		goto out;
+	}
 
 	pctx.inum = mft_no;
 	fsck_err_found();
@@ -14968,6 +15049,8 @@ static int ntfsck_check_orphaned_mft(ntfs_volume *vol)
 			ntfs_fsck_find_mftbmp_block, FSCK_BMP_FINAL,
 			bitmap_repair_decided, repair_bitmaps))
 		return STATUS_ERROR;
+	if (repair_bitmaps)
+		ntfsck_clear_freed_record_flags(vol);
 
 	return ret;
 }
@@ -15352,6 +15435,73 @@ static int ntfsck_salvage_extent_seq_no(ntfs_inode *ni)
 	return salvaged ? STATUS_OK : STATUS_ERROR;
 }
 
+static s64 *preserved_records;
+static size_t nr_preserved_records, alloc_preserved_records;
+
+static BOOL ntfsck_record_preserved(s64 mft_num);
+
+static void ntfsck_preserve_record(s64 mft_num)
+{
+	if (ntfsck_record_preserved(mft_num))
+		return;
+	if (nr_preserved_records == alloc_preserved_records) {
+		size_t n = alloc_preserved_records ? alloc_preserved_records * 2 : 16;
+		s64 *tmp = ntfs_realloc(preserved_records, n * sizeof(*tmp));
+
+		if (!tmp)
+			return;
+		preserved_records = tmp;
+		alloc_preserved_records = n;
+	}
+	preserved_records[nr_preserved_records++] = mft_num;
+}
+
+static BOOL ntfsck_record_preserved(s64 mft_num)
+{
+	size_t i;
+
+	for (i = 0; i < nr_preserved_records; i++)
+		if (preserved_records[i] == mft_num)
+			return TRUE;
+	return FALSE;
+}
+
+static void ntfsck_clear_freed_record_flags(ntfs_volume *vol)
+{
+	MFT_RECORD hdr;
+	s64 nr, mft_num;
+
+	nr = ntfsck_mft_reachable_records(vol);
+	check_mftrec_in_use(vol, FILE_first_user, 1);
+	for (mft_num = FILE_first_user; mft_num < nr; mft_num++) {
+		if (check_mftrec_in_use(vol, mft_num, 0) ||
+				ntfsck_record_preserved(mft_num) ||
+				ntfs_attr_pread(vol->mft_na,
+					mft_num << vol->mft_record_size_bits,
+					sizeof(hdr), &hdr) != sizeof(hdr) ||
+				!ntfs_is_file_record(hdr.magic) ||
+				!(hdr.flags & MFT_RECORD_IN_USE))
+			continue;
+		ntfsck_check_mft_record_unused(vol, mft_num);
+	}
+}
+
+static BOOL ntfsck_raw_record_has_attr_list(ntfs_volume *vol, s64 mft_num)
+{
+	MFT_RECORD *m;
+	u32 al_off = 0;
+
+	m = ntfs_malloc(vol->mft_record_size);
+	if (!m)
+		return TRUE;
+	if (ntfs_mft_record_read(vol, mft_num, m) ||
+			!ntfsck_walk_raw_record(vol, m,
+				ntfsck_find_raw_attr_list_cb, &al_off))
+		al_off = 0;
+	ntfs_free(m);
+	return al_off != 0;
+}
+
 static BOOL ntfsck_restore_mft_bitmap_bit(ntfs_volume *vol, s64 mft_num)
 {
 	MFT_RECORD mrec;
@@ -15413,8 +15563,15 @@ static int ntfsck_scan_mft_record(ntfs_volume *vol, s64 mft_num)
 				is_used > 0);
 	}
 	if (!ni) {
+		BOOL has_al = ntfsck_raw_record_has_attr_list(vol, mft_num);
+
+		if (has_al)
+			ntfsck_preserve_record(mft_num);
 		if (bit_restored) {
+			if (!has_al)
+				ntfsck_check_mft_record_unused(vol, mft_num);
 			ntfs_bitmap_clear_bit(vol->mftbmp_na, mft_num);
+			ntfs_fsck_mftbmp_clear(vol, mft_num);
 			check_mftrec_in_use(vol, mft_num, 1);
 		}
 		return STATUS_ERROR;
@@ -15460,10 +15617,13 @@ err_check_inode:
 			goto retry_validate;
 	}
 
-	if (bit_restored) {
-		ntfs_bitmap_clear_bit(vol->mftbmp_na, mft_num);
-		ntfs_fsck_mftbmp_clear(vol, mft_num);
-		check_mftrec_in_use(vol, mft_num, 1);
+	if (ntfsck_raw_record_has_attr_list(vol, mft_num)) {
+		ntfsck_preserve_record(mft_num);
+		if (bit_restored) {
+			ntfs_bitmap_clear_bit(vol->mftbmp_na, mft_num);
+			ntfs_fsck_mftbmp_clear(vol, mft_num);
+			check_mftrec_in_use(vol, mft_num, 1);
+		}
 		return STATUS_ERROR;
 	}
 	ntfsck_check_mft_record_unused(vol, mft_num);
@@ -15752,6 +15912,42 @@ static void ntfsck_check_mft_bitmap_size(ntfs_volume *vol)
 	fsck_err_fixed();
 }
 
+static void ntfsck_rebuild_preserved_attr_lists(ntfs_volume *vol)
+{
+	s64 *todo;
+	size_t i, n = nr_preserved_records;
+
+	if (!n)
+		return;
+	todo = ntfs_malloc(n * sizeof(*todo));
+	if (!todo)
+		return;
+	memcpy(todo, preserved_records, n * sizeof(*todo));
+	for (i = 0; i < n; i++)
+		ntfsck_rebuild_raw_attr_list(vol, todo[i], NTFSCK_AL_SEED);
+	for (i = 0; i < n; i++) {
+		size_t k;
+
+		if (!ntfsck_rebuild_raw_attr_list(vol, todo[i],
+					NTFSCK_AL_NONRESIDENT) ||
+				ntfs_bitmap_set_bit(vol->mftbmp_na, todo[i]))
+			continue;
+		for (k = 0; k < nr_preserved_records; k++) {
+			if (preserved_records[k] == todo[i]) {
+				preserved_records[k] =
+					preserved_records[--nr_preserved_records];
+				break;
+			}
+		}
+		ntfs_fsck_mftbmp_clear(vol, todo[i]);
+		check_mftrec_in_use(vol, todo[i], 1);
+		if (!ntfsck_scan_mft_record(vol, todo[i]))
+			total_cnt++;
+	}
+	free(todo);
+	nr_preserved_records = 0;
+}
+
 static void ntfsck_scan_mft_records(ntfs_volume *vol)
 {
 	s64 mft_num, nr_mft_records;
@@ -15776,6 +15972,7 @@ static void ntfsck_scan_mft_records(ntfs_volume *vol)
 			total_cnt++;
 		progress_update(&prog, mft_num + 1);
 	}
+	ntfsck_rebuild_preserved_attr_lists(vol);
 
 	fsck_end_step();
 }
@@ -16246,6 +16443,7 @@ static int ntfsck_run_repair_passes(ntfs_volume *vol, BOOL *orphan_changed)
 	orphan_recovery_changed = FALSE;
 	ntfsck_clear_orphan_list();
 	orphan_cnt = 0;
+	nr_preserved_records = 0;
 	ntfsck_clear_dir_parents();
 	ntfsck_clear_objid_notes();
 	corrupt_nonresident_runlists = 0;

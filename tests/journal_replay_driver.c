@@ -544,6 +544,50 @@ out:
 	return ret ? 1 : 0;
 }
 
+static int fixture_fill_attrlist(char **argv)
+{
+	ntfs_volume *vol = ntfs_mount(argv[2], 0);
+	ntfschar pad[3] = { const_cpu_to_le16('p'), const_cpu_to_le16('a'),
+		const_cpu_to_le16('d') };
+	ntfs_inode *ni = NULL;
+	ntfs_attr *na = NULL;
+	u8 *buf = NULL;
+	int ret = -1;
+	u32 room;
+
+	if (!vol)
+		return 2;
+	ni = ntfs_inode_open(vol, strtoull(argv[3], NULL, 10));
+	if (!ni)
+		goto out;
+	na = ntfs_attr_open(ni, AT_ATTRIBUTE_LIST, AT_UNNAMED, 0);
+	if (!na || ntfs_attr_force_non_resident(na))
+		goto out;
+	ntfs_attr_close(na);
+	na = NULL;
+	if (ntfs_inode_sync(ni))
+		goto out;
+	room = le32_to_cpu(ni->mrec->bytes_allocated) -
+		le32_to_cpu(ni->mrec->bytes_in_use);
+	if (room < 64)
+		goto out;
+	room = (room - 40) & ~7;
+	buf = calloc(1, room);
+	if (!buf || ntfs_attr_add(ni, AT_DATA, pad, 3, buf, room - 8))
+		goto out;
+	ret = 0;
+out:
+	free(buf);
+	if (na)
+		ntfs_attr_close(na);
+	if (ni && ntfs_inode_close(ni))
+		ret = -1;
+	errno = 0;
+	if (ntfs_umount(vol, FALSE))
+		ret = -1;
+	return ret ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct ntfs_device *dev;
@@ -567,6 +611,8 @@ int main(int argc, char **argv)
 		return fixture_extent(argv);
 	if (argc == 5 && !strcmp(argv[1], "--objid"))
 		return fixture_objid(argv);
+	if (argc == 4 && !strcmp(argv[1], "--fillal"))
+		return fixture_fill_attrlist(argv);
 	if (argc == 5 && !strcmp(argv[1], "--unlink"))
 		return fixture_unlink(argv);
 	if (argc == 5 && !strcmp(argv[1], "--rmindex"))

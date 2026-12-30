@@ -1796,6 +1796,30 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr.decode())
         self.assertEqual(run.stdout, payload)
 
+    def test_garbage_nonresident_attribute_list_is_rebuilt(self):
+        payload = bytes(range(256)) * 16
+        source = self.directory / "nonres.bin"
+        source.write_bytes(payload)
+        run = fixtures.command("ntfscp", self.path, source, "/nonres.bin")
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        self.image = fixtures.Image(self.path)
+        base = self.image.find("nonres.bin")
+        self.fixture_operation("--extent", self.path, base, "0x80")
+        self.fixture_operation("--fillal", self.path, base)
+        record = self.image.record(base)
+        attr = self.image.attr(record, 0x20)
+        self.assertEqual(record[attr + 8], 1)
+        runs = self.image.runs(record, attr)
+        size = fixtures.u64(record, attr + 48)
+        self.image.write_stream(runs, 0, (b"asdf\n" * size)[:size])
+        self.result(4, "-n")
+        output = self.result(1, "-y")
+        self.assertIn("Attribute list is corrupted", output)
+        self.result(0, "-n")
+        run = fixtures.command("ntfscat", self.path, "/nonres.bin")
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        self.assertEqual(run.stdout, payload)
+
     def test_extent_of_deleted_base_is_released(self):
         for extent_bitmap in ("set", "clear", "reused"):
             with self.subTest(extent_bitmap=extent_bitmap):

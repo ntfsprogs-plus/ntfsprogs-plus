@@ -1835,6 +1835,39 @@ class JournalTests(unittest.TestCase):
                 self.assertEqual(repaired[bad:4096], bytes(4096 - bad))
                 self.assertEqual(fixtures.u64(repaired, 4096 + 0x18), 4096)
 
+    def test_directory_hard_link_is_broken(self):
+        for target in ("sibling", "cycle"):
+            with self.subTest(target=target):
+                self.setUp()
+                a = int(self.fixture_operation("--mkdir", self.path, 5, "dir-a"))
+                b = int(self.fixture_operation("--mkdir", self.path, 5, "dir-b"))
+                if target == "sibling":
+                    self.fixture_operation("--link", self.path, b, a, "again")
+                    linked, parent = b, a
+                else:
+                    c = int(self.fixture_operation("--mkdir", self.path, b, "dir-c"))
+                    self.fixture_operation("--link", self.path, b, c, "loop")
+                    linked, parent = b, c
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                self.assertEqual(self.filename_parents(linked), [5])
+                listing = fixtures.command("ntfsls", "-a", "-p",
+                                           "/dir-a" if target == "sibling" else "/dir-b/dir-c",
+                                           self.path)
+                self.assertEqual(listing.returncode, 0, listing.stderr.decode())
+                self.assertNotIn(b"again", listing.stdout)
+                self.assertNotIn(b"loop", listing.stdout)
+
+    def filename_parents(self, number):
+        record = self.image.record(number)
+        parents = []
+        for offset, typ, _ in self.image.attrs(record):
+            if typ == 0x30:
+                value = offset + fixtures.u16(record, offset + 20)
+                parents.append(fixtures.u64(record, value) & ((1 << 48) - 1))
+        return parents
+
     def test_data_extent_preserves_mft_directory_flag(self):
         source = self.directory / "extent-data.bin"
         source.write_bytes(b"extent data")

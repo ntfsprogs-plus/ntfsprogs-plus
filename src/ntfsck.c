@@ -11673,6 +11673,29 @@ out:
 	return ret;
 }
 
+static BOOL ntfsck_logfile_is_v2(ntfs_volume *vol)
+{
+	RESTART_PAGE_HEADER rp;
+	ntfs_inode *ni;
+	ntfs_attr *na;
+	BOOL v2 = FALSE;
+
+	ni = ntfs_inode_open(vol, FILE_LogFile);
+	if (!ni)
+		return FALSE;
+	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+	if (na) {
+		if (ntfs_attr_pread(na, 0, sizeof(rp), &rp) == sizeof(rp) &&
+				(ntfs_is_rstr_record(rp.magic) ||
+				 ntfs_is_chkd_record(rp.magic)) &&
+				sle16_to_cpu(rp.major_ver) == 2)
+			v2 = TRUE;
+		ntfs_attr_close(na);
+	}
+	ntfs_inode_close(ni);
+	return v2;
+}
+
 static int ntfsck_reopen_rw(struct ntfs_device *dev, ntfs_volume *vol)
 {
 	if (!NVolReadOnly(vol))
@@ -11739,8 +11762,25 @@ static int ntfsck_replay_log(const char *path)
 		goto out;
 	}
 	ret = ntfs_journal_replay_prepare(probe, &replay);
-	if (!ret)
+	if (!ret) {
+		if (ntfsck_logfile_is_v2(probe)) {
+			problem_context_t pctx = {0, };
+
+			NVolSetFsck(probe);
+			if (option.flags & NTFS_MNT_FS_AUTO_REPAIR)
+				NVolSetFsAutoRepair(probe);
+			if (option.flags & NTFS_MNT_FS_YES_REPAIR)
+				NVolSetFsYesRepair(probe);
+			if (option.flags & NTFS_MNT_FS_ASK_REPAIR)
+				NVolSetFsAskRepair(probe);
+			fsck_err_found();
+			if (ntfs_fix_problem(probe, PR_LOGFILE_V2_RESET, &pctx) &&
+					!ntfsck_reopen_rw(dev, probe) &&
+					!ntfs_logfile_reset(probe))
+				fsck_err_fixed();
+		}
 		goto out;
+	}
 	fsck_err_found();
 	NVolSetFsck(probe);
 	if (option.flags & NTFS_MNT_FS_AUTO_REPAIR)
@@ -11781,6 +11821,8 @@ static int ntfsck_replay_log(const char *path)
 		goto out;
 	}
 	ret = ntfs_journal_replay_commit(replay);
+	if (!ret && ntfsck_logfile_is_v2(probe))
+		ret = ntfs_logfile_reset(probe);
 	if (!ret)
 		fsck_err_fixed();
 	else

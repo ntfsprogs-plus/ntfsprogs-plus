@@ -490,6 +490,8 @@ static BOOL ntfsck_remove_corrupt_file_name(ntfs_volume *vol, u64 mft_no);
 #define ntfsck_delete_mft	ntfsck_delete_orphaned_mft
 
 static BOOL ntfsck_repair_raw_attr_list_refs(ntfs_volume *vol, u64 mft_no);
+static int ntfsck_rebuild_attr_list(ntfs_inode *ni);
+
 static ntfs_inode *ntfsck_open_inode(ntfs_volume *vol, u64 mft_no)
 {
 	ntfs_inode *ni;
@@ -1372,6 +1374,97 @@ static BOOL ntfsck_repair_raw_attr_list_refs(ntfs_volume *vol, u64 mft_no)
 out:
 	ntfs_free(m);
 	return repaired;
+}
+
+struct ntfsck_instance_walk {
+	u16 seen[256];
+	int nr;
+	MFT_RECORD *m;
+	BOOL found;
+	BOOL fix;
+	BOOL overflow;
+};
+
+static BOOL ntfsck_instance_walk_cb(ATTR_RECORD *a, u32 offset, void *priv)
+{
+	struct ntfsck_instance_walk *w = priv;
+	u16 inst = le16_to_cpu(a->instance);
+	int i;
+
+	for (i = 0; i < w->nr; i++) {
+		if (w->seen[i] != inst)
+			continue;
+		w->found = TRUE;
+		if (!w->fix)
+			return TRUE;
+		if (le16_to_cpu(w->m->next_attr_instance) == 0xffff) {
+			w->overflow = TRUE;
+			return FALSE;
+		}
+		inst = le16_to_cpu(w->m->next_attr_instance);
+		a->instance = cpu_to_le16(inst);
+		w->m->next_attr_instance = cpu_to_le16(inst + 1);
+		break;
+	}
+	if (w->nr < (int)(sizeof(w->seen) / sizeof(w->seen[0])))
+		w->seen[w->nr++] = inst;
+	return TRUE;
+}
+
+static BOOL ntfsck_record_has_dup_instance(ntfs_inode *ni, BOOL fix)
+{
+	struct ntfsck_instance_walk w;
+
+	memset(&w, 0, sizeof(w));
+	w.m = ni->mrec;
+	w.fix = fix;
+	if (fix) {
+		u16 next = le16_to_cpu(w.m->next_attr_instance);
+		ATTR_RECORD *a;
+		u32 off = le16_to_cpu(w.m->attrs_offset);
+
+		while (off + 8 <= le32_to_cpu(w.m->bytes_in_use)) {
+			a = (ATTR_RECORD *)((u8 *)w.m + off);
+			if (a->type == AT_END || !a->length)
+				break;
+			if (le16_to_cpu(a->instance) >= next)
+				next = le16_to_cpu(a->instance) + 1;
+			off += le32_to_cpu(a->length);
+		}
+		w.m->next_attr_instance = cpu_to_le16(next);
+	}
+	ntfsck_walk_raw_record(ni->vol, w.m, ntfsck_instance_walk_cb, &w);
+	if (fix && w.found && !w.overflow)
+		ntfs_inode_mark_dirty(ni);
+	return fix ? (w.found && !w.overflow) : w.found;
+}
+
+static void ntfsck_check_instance_tags(ntfs_inode *ni)
+{
+	problem_context_t pctx = {0, };
+	BOOL changed = FALSE;
+	s32 i;
+
+	if (ni->nr_extents < 0)
+		return;
+	for (i = -1; i < ni->nr_extents; i++) {
+		ntfs_inode *rni = i < 0 ? ni : ni->extent_nis[i];
+
+		if (!ntfsck_record_has_dup_instance(rni, FALSE))
+			continue;
+		ntfs_init_problem_ctx(&pctx, rni, NULL, NULL, NULL, rni->mrec,
+				NULL, NULL);
+		fsck_err_found();
+		if (!ntfs_fix_problem(ni->vol, PR_MFT_INSTANCE_DUPLICATE, &pctx))
+			continue;
+		if (ntfsck_record_has_dup_instance(rni, TRUE)) {
+			changed = TRUE;
+			fsck_err_fixed();
+		}
+	}
+	if (changed && ni->attr_list && ntfsck_rebuild_attr_list(ni))
+		ntfs_log_error("Failed to rebuild the attribute list of "
+				"inode(%"PRIu64")\n", ni->mft_no);
 }
 
 struct ntfsck_si_base_walk {
@@ -6996,6 +7089,7 @@ static int ntfsck_check_inode(ntfs_inode *ni, INDEX_ENTRY *ie,
 		if (ntfs_inode_attach_all_extents(ni))
 			goto err_out;
 	}
+	ntfsck_check_instance_tags(ni);
 
 	ntfsck_check_link_count(ni);
 
@@ -7189,6 +7283,7 @@ static int ntfsck_check_orphan_inode(ntfs_inode *parent_ni, ntfs_inode *ni)
 		if (ntfs_inode_attach_all_extents(ni))
 			goto err_out;
 	}
+	ntfsck_check_instance_tags(ni);
 
 	if (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) {
 		ret = ntfsck_check_directory(ni);

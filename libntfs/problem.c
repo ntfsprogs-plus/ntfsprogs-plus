@@ -358,6 +358,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_OBJID_DUPLICATE,
 		"Inode(@In): object id is already used by another file. Delete it",
 	},
+	{ PR_MFT_INSTANCE_DUPLICATE,
+		"Inode(@In): two attributes share one instance tag. Renumber them",
+	},
 	{ 0, },
 };
 

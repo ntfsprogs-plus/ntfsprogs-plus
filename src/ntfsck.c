@@ -190,6 +190,8 @@ static BOOL fixup_repair_decided;
 static BOOL fixup_repair_approved;
 static BOOL fixup_repair_retry;
 static u8 *fixup_candidate_bitmap;
+static u8 *fn_index_seen;
+static s64 fn_index_seen_size;
 static size_t fixup_candidate_bitmap_size;
 static u64 fixup_salvage_candidates;
 static u64 fixup_salvaged_records;
@@ -8971,6 +8973,38 @@ static BOOL ntfsck_break_dir_hard_link(ntfs_inode *ni, FILE_NAME_ATTR *ie_fn,
 	return broken;
 }
 
+static BOOL ntfsck_index_apply_pass(void)
+{
+	return fn_size_repair_apply_pass || fn_parent_seqno_repair_apply_pass ||
+		index_reserved_repair_apply_pass;
+}
+
+static void ntfsck_count_index_link(u64 mft_no)
+{
+	if (!ntfsck_index_apply_pass() && (s64)mft_no < fn_index_seen_size &&
+			fn_index_seen[mft_no] < 255)
+		fn_index_seen[mft_no]++;
+}
+
+static BOOL ntfsck_index_links_verified(ntfs_inode *ni)
+{
+	ntfs_attr_search_ctx *ctx;
+	int names = 0;
+
+	if (fsck_errors || ni->mft_no >= (u64)fn_index_seen_size ||
+			!fn_index_seen[ni->mft_no])
+		return FALSE;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		return FALSE;
+	while (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0, CASE_SENSITIVE,
+				0, NULL, 0, ctx))
+		names++;
+	ntfs_attr_put_search_ctx(ctx);
+	return names == fn_index_seen[ni->mft_no] &&
+		names == le16_to_cpu(ni->mrec->link_count);
+}
+
 static int ntfsck_check_index(ntfs_volume *vol, INDEX_ENTRY *ie,
 		ntfs_index_context *ictx)
 {
@@ -9000,7 +9034,7 @@ static int ntfsck_check_index(ntfs_volume *vol, INDEX_ENTRY *ie,
 
 	ni = ntfsck_open_inode(vol, mft_no);
 	if (ni) {
-		BOOL is_mft_checked = FALSE;
+		BOOL is_mft_checked = FALSE, confirmed = TRUE;
 		BOOL lenient;
 
 		/*
@@ -9066,6 +9100,7 @@ static int ntfsck_check_index(ntfs_volume *vol, INDEX_ENTRY *ie,
 				ntfs_list_add_tail(&dir->list, &ntfs_dirs_list);
 			}
 			ntfsck_close_inode(ni);
+			ntfsck_count_index_link(mft_no);
 			return STATUS_OK;
 		}
 
@@ -9084,6 +9119,7 @@ static int ntfsck_check_index(ntfs_volume *vol, INDEX_ENTRY *ie,
 			 * this check may be already done in check system files.
 			 */
 			ret = ntfsck_check_system_inode(ni, ie, ictx);
+			confirmed = ret == STATUS_OK;
 		} else {
 			ret = ntfsck_check_inode(ni, ie, ictx);
 			if (ret == STATUS_NOT_FOUND) {
@@ -9128,6 +9164,8 @@ static int ntfsck_check_index(ntfs_volume *vol, INDEX_ENTRY *ie,
 				goto remove_index;
 			}
 		}
+		if (confirmed)
+			ntfsck_count_index_link(mft_no);
 	} else {
 		corrupt_index_unopenable_inodes++;
 remove_index:
@@ -10673,6 +10711,12 @@ static int ntfsck_scan_index_entries(ntfs_volume *vol)
 
 	fsck_start_step("Check index entries in volume.");
 
+	free(fn_index_seen);
+	fn_index_seen_size = vol->mft_na->initialized_size >>
+		vol->mft_record_size_bits;
+	fn_index_seen = ntfs_calloc(fn_index_seen_size);
+	if (!fn_index_seen)
+		fn_index_seen_size = 0;
 	ret = ntfsck_scan_index_entries_btree(vol);
 
 	fsck_end_step();
@@ -11005,6 +11049,10 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 			continue;
 		}
 		ntfsck_fn_drop_identical_names(ni);
+		if (ntfsck_index_links_verified(ni)) {
+			ntfsck_close_inode(ni);
+			continue;
+		}
 
 		ctx = ntfs_attr_get_search_ctx(ni, NULL);
 		if (!ctx) {
@@ -16625,6 +16673,9 @@ out:
 	}
 	free(badclus.ranges);
 	badclus.ranges = NULL;
+	free(fn_index_seen);
+	fn_index_seen = NULL;
+	fn_index_seen_size = 0;
 	if (corrupt_nonresident_runlists) {
 		ntfs_log_error("  * Non-resident cluster run: %"PRIu64" corrupted "
 				"attribute(s) were found.\n",

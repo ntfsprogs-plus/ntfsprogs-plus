@@ -1382,6 +1382,34 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(self.volume_info(repaired.mirror_record(3)), (3, 1))
         self.check_only(0)
 
+    def test_missing_volume_information_with_other_mount_repair(self):
+        def attrdef_flag(fixture):
+            record = fixture.record(4)
+            runs = fixture.runs(record, fixture.attr(record))
+            table = bytearray(fixture.read_stream(runs, 0, 0xa00))
+            table[0x8c] ^= 0x40
+            fixture.write_stream(runs, 0, table)
+
+        def upcase_a(fixture):
+            record = fixture.record(10)
+            runs = fixture.runs(record, fixture.attr(record))
+            fixture.write_stream(runs, ord("a") * 2, struct.pack("<H", ord("a")))
+
+        for name, damage in (("attrdef", attrdef_flag), ("upcase", upcase_a)):
+            with self.subTest(damage=name):
+                shutil.copyfile(self.pristine, self.image)
+                fixture = Image(self.image)
+                record = fixture.record(3)
+                self.drop_attr(record, fixture.attr(record, 0x70))
+                fixture.write_both_records(3, record)
+                damage(fixture)
+                self.check_only(4)
+                self.check_result(command("ntfsck", "-a", self.image), 1)
+                repaired = Image(self.image)
+                self.assertEqual(self.volume_info(repaired.record(3)), (3, 1))
+                self.assertEqual(self.volume_info(repaired.mirror_record(3)), (3, 1))
+                self.check_only(0)
+
     def test_invalid_volume_version_is_repaired(self):
         fixture = Image(self.image)
         record = fixture.record(3)

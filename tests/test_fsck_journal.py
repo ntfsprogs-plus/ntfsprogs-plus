@@ -2016,6 +2016,61 @@ class JournalTests(unittest.TestCase):
                 self.assertEqual(self.listing("/tree"),
                                  ["%s%03d" % (prefix, i) for i in range(300)])
 
+    def test_index_sizes_match_whole_blocks(self):
+        for damage in ("allocation", "root"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                number = int(self.fixture_operation("--mkdir", self.path, 5, "sizes"))
+                count = 60 if damage == "allocation" else 3
+                self.fixture_operation("--files", self.path, number, "f", count)
+                record = self.image.record(number)
+                if damage == "allocation":
+                    offset = self.image.attr(record, 0xa0, "$I30")
+                    (vcn, lcn, length), = self.image.runs(record, offset)
+                    spare = lcn + length
+                    self.assertFalse(fixtures.RepairTests.bitmap_cluster_used(
+                        self, self.image, spare))
+                    pairs = offset + fixtures.u16(record, offset + 32)
+                    data = fixtures.RepairTests.mapping_pairs([(vcn, lcn, length + 1)])
+                    record[pairs:pairs + len(data)] = data
+                    size = length * self.image.cluster_size
+                    struct.pack_into("<QQQ", record, offset + 40,
+                                     size + self.image.cluster_size, size + 100, size + 100)
+                    self.image.write_record(number, record)
+                    fixtures.RepairTests.set_bitmap_clusters(self, self.image, [spare])
+                    message = "not a multiple of the index block size"
+                else:
+                    offset = self.image.attr(record, 0x90, "$I30")
+                    length = fixtures.u32(record, offset + 4)
+                    attr = record[offset:offset + length]
+                    fixtures.RepairTests.resize_fixture_attr(record, offset, length + 8)
+                    record[offset:offset + length] = attr
+                    struct.pack_into("<I", record, offset + 4, length + 8)
+                    value = offset + fixtures.u16(record, offset + 20)
+                    struct.pack_into("<I", record, offset + 16,
+                                     fixtures.u32(record, offset + 16) + 8)
+                    struct.pack_into("<I", record, value + 24,
+                                     fixtures.u32(record, value + 24) + 8)
+                    self.image.write_record(number, record)
+                    message = "unused space after its last entry"
+                self.assertIn(message, self.result(4, "-n"))
+                self.result(1)
+                self.result(0, "-n")
+                record = self.image.record(number)
+                if damage == "allocation":
+                    offset = self.image.attr(record, 0xa0, "$I30")
+                    self.assertEqual(fixtures.u64(record, offset + 40), size)
+                    self.assertEqual(fixtures.u64(record, offset + 48), size)
+                    self.assertFalse(fixtures.RepairTests.bitmap_cluster_used(
+                        self, self.image, spare))
+                else:
+                    offset = self.image.attr(record, 0x90, "$I30")
+                    value = offset + fixtures.u16(record, offset + 20)
+                    self.assertEqual(fixtures.u32(record, value + 20),
+                                     fixtures.u32(record, value + 24))
+                self.assertEqual(self.listing("/sizes"),
+                                 ["f%03d" % i for i in range(count)])
+
     def filename_parents(self, number):
         record = self.image.record(number)
         parents = []

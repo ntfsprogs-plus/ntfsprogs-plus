@@ -8260,6 +8260,27 @@ static void ntfsck_validate_index_blocks(ntfs_volume *vol,
 					ni->mft_no);
 			goto out;
 		}
+		if (NAttrNonResident(ictx->ia_na) &&
+				((ictx->ia_na->data_size |
+				  ictx->ia_na->allocated_size) &
+				 (ictx->block_size - 1))) {
+			s64 size = min(ictx->ia_na->data_size,
+					ictx->ia_na->allocated_size) &
+					~((s64)ictx->block_size - 1);
+
+			fsck_err_found();
+			if (ntfs_fix_problem(vol, PR_IDX_ALLOC_SIZE_NOT_BLOCKS,
+						&pctx)) {
+				if (!ntfs_non_resident_attr_shrink(ictx->ia_na,
+							size))
+					fsck_err_fixed();
+				else
+					ntfs_log_perror("Failed to truncate "
+							"$INDEX_ALLOCATION of inode(%"
+							PRIu64")", ni->mft_no);
+			}
+		}
+
 		bmp_len = (((u64)ictx->ia_na->data_size / ictx->block_size + 63) /
 				64) * 8;
 		if (bmp_len > bmp_na->data_size)
@@ -8298,6 +8319,25 @@ static void ntfsck_validate_index_blocks(ntfs_volume *vol,
 		goto initialize_index;
 	}
 	ir_entries_len = ir_size - ir_entries_offset;
+
+	if (le32_to_cpu(ir->index.allocated_size) != ir_size) {
+		fsck_err_found();
+		if (ntfs_fix_problem(vol, PR_IDX_ROOT_SLACK, &pctx)) {
+			if (!ntfs_resident_attr_value_resize(ictx->actx->mrec,
+						ictx->actx->attr,
+						offsetof(INDEX_ROOT, index) +
+						ir_size)) {
+				ir->index.allocated_size = cpu_to_le32(ir_size);
+				if (ictx->actx->ntfs_ino)
+					ntfs_inode_mark_dirty(ictx->actx->ntfs_ino);
+				ntfs_inode_mark_dirty(ni);
+				fsck_err_fixed();
+			} else
+				ntfs_log_error("Failed to shrink the index root "
+						"of inode(%"PRIu64")\n",
+						ni->mft_no);
+		}
+	}
 
 	ir_buf = ntfs_malloc(ir_entries_len ? ir_entries_len : 1);
 	if (!ir_buf) {

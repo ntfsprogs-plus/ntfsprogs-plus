@@ -138,6 +138,8 @@ typedef enum {
 	PR_ATTRDEF_UNREADABLE,
 	PR_ATTRDEF_LENGTH_INVALID,
 	PR_IDX_ENTRY_DUPLICATE,
+	PR_IDX_ALLOC_SIZE_NOT_BLOCKS,
+	PR_IDX_ROOT_SLACK,
 } problem_code_t;
 
 typedef struct problem_context {

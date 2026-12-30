@@ -1400,6 +1400,40 @@ class RepairTests(unittest.TestCase):
                                  b"\xff" * size)
                 self.check_only(0)
 
+    @staticmethod
+    def sds_runs(fixture):
+        record = fixture.record(9)
+        return fixture.runs(record, fixture.attr(record, 0x80, "$SDS"))
+
+    def test_secure_wrong_entry_offset(self):
+        for case in ("backup", "descriptor", "drop"):
+            with self.subTest(case=case):
+                shutil.copyfile(self.pristine, self.image)
+                sii = self.secure_values("$SII")
+                fixture = Image(self.image)
+                runs = self.sds_runs(fixture)
+                entry = fixture.read_stream(runs, 0x80, 0x7c)
+                bad = bytearray(entry)
+                struct.pack_into("<Q", bad, 8, 0x90)
+                fixture.write_stream(runs, 0x80, bad)
+                if case != "backup":
+                    if case == "drop":
+                        bad[0x7b] ^= 1
+                        fixture.write_stream(runs, 0x80, bad)
+                    fixture.write_stream(runs, 0x40080, bad)
+                self.check_only(4)
+                output = self.check_result(command("ntfsck", "-a", self.image), 1)
+                self.assertIn("security_id 0x101 at offset 0x80 stores offset 0x90", output)
+                fixture = Image(self.image)
+                if case == "drop":
+                    self.assertEqual(self.secure_values("$SII"), sii[:1])
+                    self.assertEqual([v[1] for v in self.secure_values("$SDH")], [0x100])
+                else:
+                    self.assertEqual(self.secure_values("$SII"), sii)
+                    for offset in (0x80, 0x40080):
+                        self.assertEqual(fixture.read_stream(runs, offset, 0x7c), entry)
+                self.check_only(0)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

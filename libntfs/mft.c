@@ -305,12 +305,7 @@ static BOOL ntfs_mft_attr_badly_linked(const ATTR_RECORD *a, s32 space)
 
 static BOOL ntfs_mft_name_has_nul(const ntfschar *name, u32 len)
 {
-	u32 i;
-
-	for (i = 0; i < len; i++)
-		if (!name[i])
-			return TRUE;
-	return FALSE;
+	return ntfs_ucsnlen(name, len) != len;
 }
 
 static int ntfs_mft_attr_cmp(const ntfs_volume *vol, const ATTR_RECORD *x,
@@ -339,15 +334,20 @@ static void ntfs_mft_check_attr_layout(ntfs_volume *vol, const MFT_REF mref,
 		BOOL *fixed)
 {
 	u32 start = le16_to_cpu(m->attrs_offset);
-	u32 *offs, off, alen, n = 0, i, j, k;
-	ATTR_RECORD *a, *b;
+	u32 stack_offs[256];
+	u32 *offs = stack_offs, off, alen, n = 0, i, j, k;
+	ATTR_RECORD *a, *b, *prev = NULL;
+	BOOL clean = TRUE;
+	int cmp;
 	u8 *tmp;
 
 	if (!vol->upcase)
 		return;
-	offs = ntfs_malloc((vol->mft_record_size / 24 + 1) * sizeof(*offs));
-	if (!offs)
-		return;
+	if (vol->mft_record_size / 24 + 1 > sizeof(stack_offs) / sizeof(*offs)) {
+		offs = ntfs_malloc((vol->mft_record_size / 24 + 1) * sizeof(*offs));
+		if (!offs)
+			return;
+	}
 	for (off = start; off < *end; off += le32_to_cpu(a->length)) {
 		a = (ATTR_RECORD *)((u8 *)m + off);
 		if (le32_to_cpu(a->length) < offsetof(ATTR_RECORD, resident_end) ||
@@ -356,8 +356,19 @@ static void ntfs_mft_check_attr_layout(ntfs_volume *vol, const MFT_REF mref,
 				a->name_length * sizeof(ntfschar) >
 				le32_to_cpu(a->length))
 			goto out;
+		if (ntfs_mft_name_has_nul((ntfschar *)((u8 *)a +
+					le16_to_cpu(a->name_offset)), a->name_length))
+			clean = FALSE;
+		if (prev) {
+			cmp = ntfs_mft_attr_cmp(vol, prev, a);
+			if (cmp > 0 || (!cmp && a->type != AT_FILE_NAME))
+				clean = FALSE;
+		}
+		prev = a;
 		offs[n++] = off;
 	}
+	if (clean)
+		goto out;
 
 	for (i = 0; i < n; i++) {
 		a = (ATTR_RECORD *)((u8 *)m + offs[i]);
@@ -444,7 +455,8 @@ static void ntfs_mft_check_attr_layout(ntfs_volume *vol, const MFT_REF mref,
 	fsck_err_fixed();
 out:
 	pctx->a = NULL;
-	free(offs);
+	if (offs != stack_offs)
+		free(offs);
 }
 
 static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,

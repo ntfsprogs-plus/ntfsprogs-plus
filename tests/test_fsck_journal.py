@@ -1913,6 +1913,26 @@ class JournalTests(unittest.TestCase):
                 self.result(0, "-n")
                 self.assertEqual(self.listing("/dups"), ["f000", "f001", "f002"])
 
+    def test_missing_directory_index_root_is_created(self):
+        for count in (3, 60):
+            with self.subTest(count=count):
+                self.setUp()
+                number = int(self.fixture_operation("--mkdir", self.path, 5, "noroot"))
+                self.fixture_operation("--files", self.path, number, "f", count)
+                record = self.image.record(number)
+                offset = self.image.attr(record, 0x90, "$I30")
+                length = fixtures.u32(record, offset + 4)
+                used = fixtures.u32(record, 24)
+                record[offset:used - length] = record[offset + length:used]
+                record[used - length:used] = bytes(length)
+                struct.pack_into("<I", record, 24, used - length)
+                self.image.write_record(number, record)
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                self.assertEqual(self.listing("/noroot"),
+                                 ["f%03d" % i for i in range(count)])
+
     def filename_parents(self, number):
         record = self.image.record(number)
         parents = []

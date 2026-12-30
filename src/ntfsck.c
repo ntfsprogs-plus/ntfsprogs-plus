@@ -5163,7 +5163,8 @@ out:
  * directory's index root when it is missing; the orphan pass repopulates the
  * entries afterwards.
  */
-static int ntfsck_create_empty_index_root(ntfs_inode *ni)
+static int ntfsck_create_empty_index_root(ntfs_inode *ni, ntfschar *name,
+		u32 name_len, ATTR_TYPES type, COLLATION_RULES collation_rule)
 {
 	ntfs_volume *vol = ni->vol;
 	INDEX_ROOT *ir;
@@ -5176,8 +5177,8 @@ static int ntfsck_create_empty_index_root(ntfs_inode *ni)
 	if (!ir)
 		return STATUS_ERROR;
 
-	ir->type = AT_FILE_NAME;
-	ir->collation_rule = COLLATION_FILE_NAME;
+	ir->type = type;
+	ir->collation_rule = collation_rule;
 	ir->index_block_size = cpu_to_le32(vol->indx_record_size);
 	if (vol->cluster_size <= vol->indx_record_size)
 		ir->clusters_per_index_block =
@@ -5193,7 +5194,7 @@ static int ntfsck_create_empty_index_root(ntfs_inode *ni)
 	ie->key_length = const_cpu_to_le16(0);
 	ie->ie_flags = INDEX_ENTRY_END;
 
-	ret = ntfs_attr_add(ni, AT_INDEX_ROOT, NTFS_INDEX_I30, 4,
+	ret = ntfs_attr_add(ni, AT_INDEX_ROOT, name, name_len,
 			(u8 *)ir, ir_len);
 	free(ir);
 	return ret ? STATUS_ERROR : STATUS_OK;
@@ -5218,7 +5219,9 @@ static int ntfsck_check_directory(ntfs_inode *ni)
 				ni->mrec, NULL, NULL);
 		fsck_err_found();
 		if (!ntfs_fix_problem(ni->vol, PR_DIR_IDX_INITIALIZE, &pctx) ||
-				ntfsck_create_empty_index_root(ni) ||
+				ntfsck_create_empty_index_root(ni,
+					NTFS_INDEX_I30, 4, AT_FILE_NAME,
+					COLLATION_FILE_NAME) ||
 				ntfsck_initialize_index_attr(ni)) {
 			ret = STATUS_ERROR;
 			goto out;
@@ -10626,65 +10629,6 @@ static BOOL ntfsck_security_descriptor_layout_valid(const SECURITY_DESCRIPTOR_RE
 }
 
 /*
- * ntfsck_check_secure_index - cross-check one $SDS entry against $SII or $SDH.
- *
- * The index must hold an entry for @key whose cached header
- * {hash, security_id, offset, length} matches the $SDS entry @ref. A missing
- * or disagreeing index entry means the security database is inconsistent.
- * Read-only: inconsistencies are reported, never rewritten.
- */
-static void ntfsck_check_secure_index(ntfs_volume *vol,
-		ntfs_index_context *ictx, const void *key, int key_len,
-		const SECURITY_DESCRIPTOR_HEADER *ref, problem_code_t pcode,
-		const char *idxname, problem_context_t *pctx)
-{
-	const INDEX_ENTRY *ie;
-	const SECURITY_DESCRIPTOR_HEADER *h;
-	u16 doff;
-
-	if (!ictx)
-		return;		/* index absent - already reported by caller */
-
-	ntfs_index_ctx_reinit(ictx);
-	if (ntfs_index_lookup(key, key_len, ictx)) {
-		fsck_err_found();
-		ntfs_log_error("$Secure %s: no index entry for security_id %u "
-				"(offset %"PRIu64")\n", idxname,
-				le32_to_cpu(ref->security_id),
-				le64_to_cpu(ref->offset));
-		ntfs_fix_problem(vol, pcode, pctx);
-		return;
-	}
-
-	/*
-	 * The entry data (a SECURITY_DESCRIPTOR_HEADER for both $SII and $SDH)
-	 * lives at ie->data_offset, not at ictx->data (which points at the key).
-	 */
-	ie = ictx->entry;
-	doff = le16_to_cpu(ie->data_offset);
-	if (doff + sizeof(*h) > le16_to_cpu(ie->length)) {
-		fsck_err_found();
-		ntfs_log_error("$Secure %s: index entry for security_id %u "
-				"has a truncated data record (offset %"PRIu64")\n",
-				idxname, le32_to_cpu(ref->security_id),
-				le64_to_cpu(ref->offset));
-		ntfs_fix_problem(vol, pcode, pctx);
-		return;
-	}
-
-	h = (const SECURITY_DESCRIPTOR_HEADER *)((const u8 *)ie + doff);
-	if (h->hash != ref->hash || h->security_id != ref->security_id ||
-			h->offset != ref->offset || h->length != ref->length) {
-		fsck_err_found();
-		ntfs_log_error("$Secure %s: index entry for security_id %u "
-				"disagrees with $SDS (offset %"PRIu64")\n",
-				idxname, le32_to_cpu(ref->security_id),
-				le64_to_cpu(ref->offset));
-		ntfs_fix_problem(vol, pcode, pctx);
-	}
-}
-
-/*
  * ntfsck_secure_is_live - is this $SDS entry part of the authoritative live set?
  *
  * $SDS is not a densely packed array: Windows leaves gaps and stale descriptors
@@ -10720,8 +10664,8 @@ static int ntfsck_secure_is_live(ntfs_index_context *sii, le32 sid, le64 offset)
 
 /*
  * Does @ictx already hold an entry for @key whose cached header matches @ref?
- * The read-only counterpart of ntfsck_check_secure_index(), used to decide
- * whether $SDH needs rebuilding without reporting each descriptor.
+ * Used to decide whether $SDH needs rebuilding without reporting each
+ * descriptor.
  */
 static BOOL ntfsck_secure_index_present(ntfs_index_context *ictx,
 		const void *key, int key_len,
@@ -10759,6 +10703,58 @@ static BOOL ntfsck_sds_size_valid(ntfs_attr *na)
 		(u64)na->data_size <= ntfsck_volume_size(na->ni->vol);
 }
 
+static int ntfsck_reset_secure_index(ntfs_inode *ni, ntfschar *name,
+		COLLATION_RULES collation_rule)
+{
+	if (ntfs_attr_exist(ni, AT_INDEX_ROOT, name, 4))
+		return ntfsck_initialize_named_index_attr(ni, name, 4);
+	return ntfsck_create_empty_index_root(ni, name, 4, AT_UNUSED,
+			collation_rule);
+}
+
+static int ntfsck_secure_index_add(ntfs_inode *ni, BOOL sii,
+		const SECURITY_DESCRIPTOR_HEADER *h)
+{
+	u8 iebuf[sizeof(INDEX_ENTRY)];
+	INDEX_ENTRY *ie = (INDEX_ENTRY *)iebuf;
+	ntfs_index_context *ictx;
+	int err;
+
+	memset(iebuf, 0, sizeof(iebuf));
+	ie->data_length = const_cpu_to_le16(sizeof(*h));
+	if (sii) {
+		ie->data_offset = const_cpu_to_le16(0x14);
+		ie->length = const_cpu_to_le16(0x28);
+		ie->key_length = const_cpu_to_le16(sizeof(SII_INDEX_KEY));
+		ie->key.sii.security_id = h->security_id;
+	} else {
+		ie->data_offset = const_cpu_to_le16(0x18);
+		ie->length = const_cpu_to_le16(0x30);
+		ie->key_length = const_cpu_to_le16(sizeof(SDH_INDEX_KEY));
+		ie->key.sdh.hash = h->hash;
+		ie->key.sdh.security_id = h->security_id;
+		((SDH_INDEX_DATA *)(iebuf + 0x18))->reserved_II =
+			const_cpu_to_le32(0x00490049);
+	}
+	memcpy(iebuf + le16_to_cpu(ie->data_offset), h, sizeof(*h));
+
+	/*
+	 * Use a fresh context per insert: ntfs_ie_add() leaves a
+	 * modified index block only marked dirty in icx->ib, and
+	 * a subsequent ntfs_index_lookup() on the same context
+	 * reads a fresh block from disk, discarding the pending
+	 * write. ntfs_index_ctx_put() flushes it, so scope each
+	 * add to its own get/put pair as ntfs_index_add_filename
+	 * does.
+	 */
+	ictx = ntfs_index_ctx_get(ni, sii ? NTFS_INDEX_SII : NTFS_INDEX_SDH, 4);
+	if (!ictx)
+		return -1;
+	err = ntfs_ie_add(ictx, ie);
+	ntfs_index_ctx_put(ictx);
+	return err;
+}
+
 /*
  * ntfsck_rebuild_secure_sdh - regenerate $Secure's $SDH index from $SDS/$SII.
  *
@@ -10779,9 +10775,6 @@ static int ntfsck_rebuild_secure_sdh(ntfs_inode *ni, ntfs_index_context *sii)
 {
 	ntfs_attr *na = NULL;
 	u8 *pbuf = NULL;
-	u8 iebuf[sizeof(INDEX_ENTRY)];
-	INDEX_ENTRY *ie = (INDEX_ENTRY *)iebuf;
-	SDH_INDEX_DATA *sdh_data;
 	s64 data_size, base;
 	int ret = -1;
 
@@ -10789,7 +10782,8 @@ static int ntfsck_rebuild_secure_sdh(ntfs_inode *ni, ntfs_index_context *sii)
 		return -1;
 
 	/* Empty $SDH so it can be repopulated from scratch. */
-	if (ntfsck_initialize_named_index_attr(ni, NTFS_INDEX_SDH, 4))
+	if (ntfsck_reset_secure_index(ni, NTFS_INDEX_SDH,
+				COLLATION_NTOFS_SECURITY_HASH))
 		return -1;
 
 	na = ntfs_attr_open(ni, AT_DATA, STREAM_SDS, 4);
@@ -10814,8 +10808,6 @@ static int ntfsck_rebuild_secure_sdh(ntfs_inode *ni, ntfs_index_context *sii)
 		while (p + (s64)NTFSCK_SDS_HDR <= plen) {
 			SDS_ENTRY *e = (SDS_ENTRY *)(pbuf + p);
 			u32 length = le32_to_cpu(e->length);
-			ntfs_index_context *sdh;
-			int add_err;
 
 			if (!length && !le32_to_cpu(e->security_id))
 				break;
@@ -10825,43 +10817,11 @@ static int ntfsck_rebuild_secure_sdh(ntfs_inode *ni, ntfs_index_context *sii)
 				p += NTFSCK_SDS_ALIGN;
 				continue;
 			}
-			if (!ntfsck_secure_is_live(sii, e->security_id, e->offset))
-				goto next;
-
-			/* One $SDH entry, laid out exactly as mkntfs builds it. */
-			memset(iebuf, 0, sizeof(iebuf));
-			ie->data_offset = const_cpu_to_le16(0x18);
-			ie->data_length = const_cpu_to_le16(0x14);
-			ie->reservedV = const_cpu_to_le32(0);
-			ie->length = const_cpu_to_le16(0x30);
-			ie->key_length = const_cpu_to_le16(0x08);
-			ie->ie_flags = const_cpu_to_le16(0);
-			ie->key.sdh.hash = e->hash;
-			ie->key.sdh.security_id = e->security_id;
-			sdh_data = (SDH_INDEX_DATA *)((u8 *)ie + 0x18);
-			sdh_data->hash = e->hash;
-			sdh_data->security_id = e->security_id;
-			sdh_data->offset = e->offset;
-			sdh_data->length = e->length;
-			sdh_data->reserved_II = const_cpu_to_le32(0x00490049);
-
-			/*
-			 * Use a fresh context per insert: ntfs_ie_add() leaves a
-			 * modified index block only marked dirty in icx->ib, and
-			 * a subsequent ntfs_index_lookup() on the same context
-			 * reads a fresh block from disk, discarding the pending
-			 * write. ntfs_index_ctx_put() flushes it, so scope each
-			 * add to its own get/put pair as ntfs_index_add_filename
-			 * does.
-			 */
-			sdh = ntfs_index_ctx_get(ni, NTFS_INDEX_SDH, 4);
-			if (!sdh)
+			if (ntfsck_secure_is_live(sii, e->security_id,
+						e->offset) &&
+					ntfsck_secure_index_add(ni, FALSE,
+						(SECURITY_DESCRIPTOR_HEADER *)e))
 				goto out;
-			add_err = ntfs_ie_add(sdh, ie);
-			ntfs_index_ctx_put(sdh);
-			if (add_err)
-				goto out;
-next:
 			p = (p + length + NTFSCK_SDS_ALIGN - 1) &
 					~(s64)(NTFSCK_SDS_ALIGN - 1);
 		}
@@ -10884,58 +10844,221 @@ out:
 	return ret;
 }
 
+static BOOL ntfsck_sds_entry_valid(const u8 *buf, s64 len, s64 p, s64 pos)
+{
+	const SDS_ENTRY *e = (const SDS_ENTRY *)(buf + p);
+	const SECURITY_DESCRIPTOR_RELATIVE *sd;
+	u32 length, descr_len;
+
+	if (len < p + (s64)NTFSCK_SDS_HDR)
+		return FALSE;
+	length = le32_to_cpu(e->length);
+	if (le64_to_cpu(e->offset) != (u64)pos || length < NTFSCK_SDS_HDR ||
+			p + length > len)
+		return FALSE;
+	descr_len = length - NTFSCK_SDS_HDR;
+	sd = (const SECURITY_DESCRIPTOR_RELATIVE *)(buf + p + NTFSCK_SDS_HDR);
+	return descr_len >= sizeof(SECURITY_DESCRIPTOR_RELATIVE) &&
+		sd->revision == SECURITY_DESCRIPTOR_REVISION &&
+		ntfsck_security_descriptor_layout_valid(sd, descr_len) &&
+		ntfsck_security_hash(sd, descr_len) == e->hash;
+}
+
 static BOOL ntfsck_sds_backup_entry_valid(const u8 *bbuf, s64 blen, s64 p,
 		const SDS_ENTRY *primary)
 {
 	const SDS_ENTRY *b = (const SDS_ENTRY *)(bbuf + p);
-	const SECURITY_DESCRIPTOR_RELATIVE *sd;
-	u32 length, descr_len;
 
-	if (blen < p + (s64)NTFSCK_SDS_HDR)
+	return blen >= p + (s64)NTFSCK_SDS_HDR &&
+		b->length == primary->length &&
+		b->security_id == primary->security_id &&
+		ntfsck_sds_entry_valid(bbuf, blen, p,
+				le64_to_cpu(primary->offset));
+}
+
+static BOOL ntfsck_sds_read_pair(ntfs_attr *na, s64 base, u8 *pbuf, s64 *plen,
+		u8 *bbuf, s64 *blen)
+{
+	*plen = na->data_size - base;
+	if (*plen > NTFSCK_SDS_BLOCK)
+		*plen = NTFSCK_SDS_BLOCK;
+	if (ntfs_attr_pread(na, base, *plen, pbuf) != *plen)
 		return FALSE;
-	length = le32_to_cpu(b->length);
-	if (b->length != primary->length || b->offset != primary->offset ||
-			b->security_id != primary->security_id ||
-			length < NTFSCK_SDS_HDR || p + length > blen)
+
+	*blen = na->data_size - (base + NTFSCK_SDS_BLOCK);
+	if (*blen > NTFSCK_SDS_BLOCK)
+		*blen = NTFSCK_SDS_BLOCK;
+	if (*blen <= 0 || ntfs_attr_pread(na, base + NTFSCK_SDS_BLOCK, *blen,
+				bbuf) != *blen)
+		*blen = 0;
+	return TRUE;
+}
+
+static BOOL ntfsck_sii_ref_valid(ntfs_attr *na,
+		const SECURITY_DESCRIPTOR_HEADER *h)
+{
+	u64 off = le64_to_cpu(h->offset);
+	u32 len = le32_to_cpu(h->length);
+	SECURITY_DESCRIPTOR_HEADER cur;
+
+	if (len < NTFSCK_SDS_HDR || (off & (NTFSCK_SDS_ALIGN - 1)) ||
+			(off & NTFSCK_SDS_BLOCK) ||
+			(off & (NTFSCK_SDS_BLOCK - 1)) + len > NTFSCK_SDS_BLOCK ||
+			off + len > (u64)na->data_size)
 		return FALSE;
-	descr_len = length - NTFSCK_SDS_HDR;
-	sd = (const SECURITY_DESCRIPTOR_RELATIVE *)(bbuf + p + NTFSCK_SDS_HDR);
-	return descr_len >= sizeof(SECURITY_DESCRIPTOR_RELATIVE) &&
-		sd->revision == SECURITY_DESCRIPTOR_REVISION &&
-		ntfsck_security_descriptor_layout_valid(
-			(SECURITY_DESCRIPTOR_RELATIVE *)sd, descr_len) &&
-		ntfsck_security_hash(sd, descr_len) == b->hash;
+	if (ntfs_attr_pread(na, off, sizeof(cur), &cur) != sizeof(cur))
+		return FALSE;
+	return !memcmp(&cur, h, sizeof(cur));
+}
+
+static int ntfsck_audit_secure_sii(ntfs_attr *na, ntfs_index_context *sii)
+{
+	SII_INDEX_KEY key;
+	INDEX_ENTRY *ie;
+	int bad = 0;
+
+	ntfs_index_ctx_reinit(sii);
+	key.security_id = const_cpu_to_le32(0);
+	if (ntfs_index_lookup(&key, sizeof(key), sii) && errno != ENOENT) {
+		ntfs_log_error("$Secure $SII: index is unreadable\n");
+		return 1;
+	}
+
+	ie = sii->entry;
+	if (ie && (ie->ie_flags & INDEX_ENTRY_END))
+		ie = ntfs_index_next(ie, sii);
+	for (; ie; ie = ntfs_index_next(ie, sii)) {
+		u16 doff = le16_to_cpu(ie->data_offset);
+		const SECURITY_DESCRIPTOR_HEADER *h =
+			(const SECURITY_DESCRIPTOR_HEADER *)((u8 *)ie + doff);
+
+		if (le16_to_cpu(ie->key_length) != sizeof(SII_INDEX_KEY) ||
+				doff + sizeof(*h) > le16_to_cpu(ie->length) ||
+				h->security_id != ie->key.sii.security_id ||
+				!ntfsck_sii_ref_valid(na, h)) {
+			ntfs_log_error("$Secure $SII: entry for security_id "
+					"0x%x does not match $SDS\n",
+					le32_to_cpu(ie->key.sii.security_id));
+			bad++;
+		}
+	}
+	ntfs_index_ctx_reinit(sii);
+	return bad;
+}
+
+static int ntfsck_sds_live_cmp(const void *a, const void *b)
+{
+	const SECURITY_DESCRIPTOR_HEADER *x = a, *y = b;
+	u32 xs = le32_to_cpu(x->security_id), ys = le32_to_cpu(y->security_id);
+	u64 xo = le64_to_cpu(x->offset), yo = le64_to_cpu(y->offset);
+
+	if (xs != ys)
+		return xs < ys ? -1 : 1;
+	return xo < yo ? -1 : xo > yo;
+}
+
+static int ntfsck_collect_secure_live(ntfs_attr *na, u8 *pbuf, u8 *bbuf,
+		SECURITY_DESCRIPTOR_HEADER **out)
+{
+	SECURITY_DESCRIPTOR_HEADER *live = NULL, *tmp;
+	int n = 0, alloc = 0, i, j;
+	s64 base;
+
+	for (base = 0; base < na->data_size; base += 2 * NTFSCK_SDS_BLOCK) {
+		s64 plen, blen, p = 0;
+
+		if (!ntfsck_sds_read_pair(na, base, pbuf, &plen, bbuf, &blen))
+			goto err;
+		while (p + (s64)NTFSCK_SDS_HDR <= plen) {
+			SDS_ENTRY *e = (SDS_ENTRY *)(pbuf + p);
+			u32 length = le32_to_cpu(e->length);
+			const u8 *src = NULL;
+
+			if (!length && !le32_to_cpu(e->security_id))
+				break;
+			if (le64_to_cpu(e->offset) != (u64)(base + p) ||
+					length < NTFSCK_SDS_HDR ||
+					p + length > plen) {
+				p += NTFSCK_SDS_ALIGN;
+				continue;
+			}
+			if (ntfsck_sds_entry_valid(pbuf, plen, p, base + p))
+				src = pbuf + p;
+			else if (ntfsck_sds_backup_entry_valid(bbuf, blen, p, e))
+				src = bbuf + p;
+			if (src) {
+				if (n == alloc) {
+					alloc = alloc ? alloc * 2 : 64;
+					tmp = ntfs_realloc(live,
+							alloc * sizeof(*live));
+					if (!tmp)
+						goto err;
+					live = tmp;
+				}
+				memcpy(&live[n++], src, sizeof(*live));
+			}
+			p = (p + length + NTFSCK_SDS_ALIGN - 1) &
+					~(s64)(NTFSCK_SDS_ALIGN - 1);
+		}
+	}
+
+	if (n)
+		qsort(live, n, sizeof(*live), ntfsck_sds_live_cmp);
+	for (i = j = 0; i < n; i++) {
+		if (i + 1 < n && live[i + 1].security_id == live[i].security_id)
+			continue;
+		live[j++] = live[i];
+	}
+	*out = live;
+	return j;
+err:
+	free(live);
+	return -1;
+}
+
+static int ntfsck_rebuild_secure_sii(ntfs_inode *ni,
+		const SECURITY_DESCRIPTOR_HEADER *live, int nr_live)
+{
+	int i;
+
+	if (ntfsck_reset_secure_index(ni, NTFS_INDEX_SII,
+				COLLATION_NTOFS_ULONG))
+		return -1;
+	for (i = 0; i < nr_live; i++)
+		if (ntfsck_secure_index_add(ni, TRUE, &live[i]))
+			return -1;
+	return ntfs_inode_sync(ni);
 }
 
 /*
  * ntfsck_check_secure - deep cross-validation of $Secure ($SDS).
  *
- * Walks the $SDS stream one primary/backup block pair at a time. Because $SDS
- * legitimately contains gaps and retired descriptors between live entries, only
- * the entries the $SII index still references are validated; dead space is
- * skipped rather than mistaken for corruption. For every live descriptor it
- * verifies:
+ * $SII must point every security_id at an $SDS entry with the same header;
+ * when it is missing or does not, it is rebuilt from the valid $SDS entries.
+ * Then the $SDS stream is walked one primary/backup block pair at a time.
+ * Because $SDS legitimately contains gaps and retired descriptors between
+ * live entries, only the entries the $SII index still references are
+ * validated; dead space is skipped rather than mistaken for corruption. For
+ * every live descriptor it verifies:
  *   - the entry's self-recorded offset matches its physical position;
  *   - the entry length and descriptor stay within the stream;
  *   - the descriptor revision is valid;
  *   - the recomputed hash matches the hash cached in the entry header;
  *   - the backup copy (primary offset + 0x40000) is byte-identical;
- *   - the $SII and $SDH index entries for the descriptor exist and their
- *     cached {hash, security_id, offset, length} header agrees with $SDS.
+ *   - the $SDH index entry for the descriptor exists and its cached
+ *     {hash, security_id, offset, length} header agrees with $SDS.
  *
- * This is a read-only integrity pass: the security database is never rewritten,
- * because reconstructing $SDS / $SII / $SDH from partial data risks corrupting
- * the access control of every file. Detected inconsistencies are reported so
- * that an operator can decide how to recover.
+ * A damaged copy is only ever replaced by a copy that validates.
  */
 static void ntfsck_check_secure(ntfs_inode *ni)
 {
 	ntfs_volume *vol = ni->vol;
 	ntfs_attr *na;
 	ntfs_index_context *sii = NULL, *sdh = NULL;
+	SECURITY_DESCRIPTOR_HEADER *live = NULL;
 	u8 *pbuf = NULL, *bbuf = NULL;
 	s64 data_size, base;
-	int sdh_bad = 0;
+	int sdh_bad = 0, sii_bad = 0, nr_live;
 	problem_context_t pctx = {0, };
 
 	na = ntfs_attr_open(ni, AT_DATA, STREAM_SDS, 4);
@@ -10960,42 +11083,40 @@ static void ntfsck_check_secure(ntfs_inode *ni)
 
 	ntfs_init_problem_ctx(&pctx, ni, na, NULL, NULL, ni->mrec, NULL, NULL);
 
-	/* Index contexts for cross-checking each descriptor against $SII/$SDH. */
-	if (ntfs_attr_exist(ni, AT_INDEX_ROOT, NTFS_INDEX_SII, 4))
+	if (ntfs_attr_exist(ni, AT_INDEX_ROOT, NTFS_INDEX_SII, 4)) {
 		sii = ntfs_index_ctx_get(ni, NTFS_INDEX_SII, 4);
-	else {
-		fsck_err_found();
+		if (sii)
+			sii_bad = ntfsck_audit_secure_sii(na, sii);
+	} else {
 		ntfs_log_error("$Secure: $SII index is missing\n");
-		ntfs_fix_problem(vol, PR_SECURE_SII_MISMATCH, &pctx);
+		sii_bad = 1;
 	}
+	if (sii_bad) {
+		fsck_err_found();
+		if (ntfs_fix_problem(vol, PR_SECURE_SII_REBUILD, &pctx)) {
+			nr_live = ntfsck_collect_secure_live(na, pbuf, bbuf,
+					&live);
+			if (sii)
+				ntfs_index_ctx_put(sii);
+			sii = NULL;
+			if (nr_live >= 0 &&
+					!ntfsck_rebuild_secure_sii(ni, live, nr_live))
+				fsck_err_fixed();
+			if (ntfs_attr_exist(ni, AT_INDEX_ROOT, NTFS_INDEX_SII, 4))
+				sii = ntfs_index_ctx_get(ni, NTFS_INDEX_SII, 4);
+		}
+	}
+
 	if (ntfs_attr_exist(ni, AT_INDEX_ROOT, NTFS_INDEX_SDH, 4))
 		sdh = ntfs_index_ctx_get(ni, NTFS_INDEX_SDH, 4);
-	else {
-		fsck_err_found();
-		ntfs_log_error("$Secure: $SDH index is missing\n");
-		ntfs_fix_problem(vol, PR_SECURE_SDH_MISMATCH, &pctx);
-	}
 
 	/* Iterate over primary blocks; each has its backup 0x40000 later. */
 	for (base = 0; base < data_size; base += 2 * NTFSCK_SDS_BLOCK) {
-		s64 plen = data_size - base;
-		s64 blen;
+		s64 plen, blen;
 		s64 p;
 
-		if (plen > NTFSCK_SDS_BLOCK)
-			plen = NTFSCK_SDS_BLOCK;
-		if (ntfs_attr_pread(na, base, plen, pbuf) != plen)
+		if (!ntfsck_sds_read_pair(na, base, pbuf, &plen, bbuf, &blen))
 			break;
-
-		blen = data_size - (base + NTFSCK_SDS_BLOCK);
-		if (blen > NTFSCK_SDS_BLOCK)
-			blen = NTFSCK_SDS_BLOCK;
-		if (blen > 0) {
-			if (ntfs_attr_pread(na, base + NTFSCK_SDS_BLOCK, blen,
-					bbuf) != blen)
-				blen = 0;
-		} else
-			blen = 0;
 
 		p = 0;
 		while (p + (s64)NTFSCK_SDS_HDR <= plen) {
@@ -11004,7 +11125,6 @@ static void ntfsck_check_secure(ntfs_inode *ni)
 			u32 descr_len;
 			SECURITY_DESCRIPTOR_RELATIVE *sd;
 			SECURITY_DESCRIPTOR_HEADER ref;
-			SII_INDEX_KEY siikey;
 			SDH_INDEX_KEY sdhkey;
 			BOOL primary_valid = FALSE;
 			problem_code_t code = PR_SECURE_SDS_ENTRY_CORRUPTED;
@@ -11095,16 +11215,10 @@ static void ntfsck_check_secure(ntfs_inode *ni)
 				}
 			}
 
-			/* Cross-check the descriptor's $SII and $SDH entries. */
 			ref.hash = e->hash;
 			ref.security_id = e->security_id;
 			ref.offset = e->offset;
 			ref.length = e->length;
-
-			siikey.security_id = e->security_id;
-			ntfsck_check_secure_index(vol, sii, &siikey,
-					sizeof(siikey), &ref,
-					PR_SECURE_SII_MISMATCH, "$SII", &pctx);
 
 			/*
 			 * $SDH is derived, so a single wrong entry condemns the
@@ -11139,12 +11253,20 @@ next_entry:
 				fsck_err_fixed();
 		}
 	}
+	if (!ntfs_attr_exist(ni, AT_INDEX_ROOT, NTFS_INDEX_SDH, 4)) {
+		fsck_err_found();
+		ntfs_log_error("$Secure: $SDH index is missing\n");
+		if (sii && ntfs_fix_problem(vol, PR_SECURE_SDH_MISMATCH, &pctx) &&
+				!ntfsck_rebuild_secure_sdh(ni, sii))
+			fsck_err_fixed();
+	}
 
 out:
 	if (sii)
 		ntfs_index_ctx_put(sii);
 	if (sdh)
 		ntfs_index_ctx_put(sdh);
+	free(live);
 	free(pbuf);
 	free(bbuf);
 	ntfs_attr_close(na);

@@ -955,6 +955,57 @@ class RepairTests(unittest.TestCase):
         self.assert_badclus([5000])
         self.check_only(0)
 
+    @staticmethod
+    def secure_index(fixture, name):
+        record = fixture.record(9)
+        offset = fixture.attr(record, 0x90, name)
+        header = offset + u16(record, offset + 20) + 16
+        entry = header + u32(record, header)
+        end = header + u32(record, header + 4)
+        entries = []
+        while entry < end and not u16(record, entry + 12) & 2:
+            data = entry + u16(record, entry)
+            entries.append((data, struct.unpack_from("<IIQI", record, data)))
+            entry += u16(record, entry + 8)
+        return record, entries
+
+    def secure_values(self, name):
+        return [values for _, values in self.secure_index(Image(self.image), name)[1]]
+
+    def test_secure_missing_sii_is_rebuilt(self):
+        expected = self.secure_values("$SII")
+        self.assertEqual(len(expected), 2)
+        fixture = Image(self.image)
+        record = fixture.record(9)
+        self.resize_fixture_attr(record, fixture.attr(record, 0x90, "$SII"), 0)
+        fixture.write_record(9, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual(self.secure_values("$SII"), expected)
+        self.check_only(0)
+
+    def test_secure_wrong_sii_is_rebuilt(self):
+        expected = self.secure_values("$SII")
+        fixture = Image(self.image)
+        record, entries = self.secure_index(fixture, "$SII")
+        struct.pack_into("<Q", record, entries[1][0] + 8, 0x1000)
+        fixture.write_record(9, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual(self.secure_values("$SII"), expected)
+        self.check_only(0)
+
+    def test_secure_missing_sdh_is_rebuilt(self):
+        expected = self.secure_values("$SDH")
+        fixture = Image(self.image)
+        record = fixture.record(9)
+        self.resize_fixture_attr(record, fixture.attr(record, 0x90, "$SDH"), 0)
+        fixture.write_record(9, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual(self.secure_values("$SDH"), expected)
+        self.check_only(0)
+
 
     def plant_si_flags(self, fixture, number, flags):
         record = fixture.record(number)

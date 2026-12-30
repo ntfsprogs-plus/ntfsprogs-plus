@@ -429,6 +429,9 @@ static struct ntfs_problem problem_table[] = {
 		"Inode(@In): Win32 name(@IN) has no DOS name. Make it POSIX",
 		PR_PREEN_NOMSG,
 	},
+	{ PR_SECURE_SII_REBUILD,
+		"Inode(@In): $Secure $SII index is missing or does not match $SDS. Rebuild it from $SDS",
+	},
 	{ 0, },
 };
 

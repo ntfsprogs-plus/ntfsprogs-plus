@@ -607,9 +607,8 @@ static int ntfs_mftmirr_load(ntfs_volume *vol)
 
 	vol->mftmirr_na = ntfs_attr_open(vol->mftmirr_ni, AT_DATA, AT_UNNAMED, 0);
 	if (NVolFsck(vol) || NVolReadOnly(vol)) {
-		if (ntfs_mftmirr_run_ok(vol))
-			vol->mftmirr_lcn = vol->mftmirr_na->rl->lcn;
-		else
+		if (!ntfs_mftmirr_run_ok(vol) ||
+				vol->mftmirr_na->rl->lcn != vol->mftmirr_lcn)
 			NVolSetMftMirrBad(vol);
 	} else if (!vol->mftmirr_na) {
 		ntfs_log_perror("Failed to open $MFTMirr/$DATA");
@@ -2355,10 +2354,6 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 
 	if (NVolMftMirrBad(vol)) {
 		memset(m2, 0, vol->mftmirr_size << vol->mft_record_size_bits);
-		if (vol->mftmirr_na)
-			ntfs_attr_mst_pread(vol->mftmirr_na, 0,
-					vol->mftmirr_size,
-					vol->mft_record_size, m2);
 		l = vol->mftmirr_size;
 	} else
 		l = ntfs_attr_mst_pread(vol->mftmirr_na, 0, vol->mftmirr_size,

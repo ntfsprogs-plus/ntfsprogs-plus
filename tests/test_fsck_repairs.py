@@ -420,6 +420,17 @@ class RepairTests(unittest.TestCase):
                          [0x10, 0x30, 0x50, 0x80])
         self.check_only(0)
 
+    def test_zero_gap_before_end_marker_is_handled(self):
+        fixture, number = self.add_file("gap.bin", b"x")
+        record = fixture.record(number)
+        start = u16(record, 20)
+        record[start:start + 24] = bytes(16) + b"\xff\xff\xff\xff\0\0\0\0"
+        struct.pack_into("<I", record, 24, start + 24)
+        fixture.write_record(number, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.check_only(0)
+
     def test_zeroed_attribute_area_is_not_truncated(self):
         fixture, number = self.add_file("free.bin", b"free payload")
         self.check_result(command("ntfsck", "-a", self.image), 0)

@@ -350,7 +350,9 @@ static void ntfs_mft_check_attr_layout(ntfs_volume *vol, const MFT_REF mref,
 		return;
 	for (off = start; off < *end; off += le32_to_cpu(a->length)) {
 		a = (ATTR_RECORD *)((u8 *)m + off);
-		if ((u32)le16_to_cpu(a->name_offset) +
+		if (le32_to_cpu(a->length) < offsetof(ATTR_RECORD, resident_end) ||
+				le32_to_cpu(a->length) > *end - off ||
+				(u32)le16_to_cpu(a->name_offset) +
 				a->name_length * sizeof(ntfschar) >
 				le32_to_cpu(a->length))
 			goto out;

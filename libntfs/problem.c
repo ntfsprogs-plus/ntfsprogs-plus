@@ -361,6 +361,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_MFT_INSTANCE_DUPLICATE,
 		"Inode(@In): two attributes share one instance tag. Renumber them",
 	},
+	{ PR_USNJRNL_RECORD_CORRUPTED,
+		"$UsnJrnl $J has a corrupt change record at offset @Id. Clear the rest of its page",
+	},
 	{ 0, },
 };
 

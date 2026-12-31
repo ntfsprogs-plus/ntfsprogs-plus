@@ -492,6 +492,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_BADCLUS_ADD,
 		"@Sd free cluster(s) cannot be read. Add them to the Bad Clusters File",
 	},
+	{ PR_EXTEND_FILE_INDEX_MISSING,
+		"Inode(@In): $Extend/@IN is missing a view index. Add it",
+	},
 	{ 0, },
 };
 

@@ -167,6 +167,7 @@ typedef enum {
 	PR_EA_INFO_MISMATCH,
 	PR_SI_SPARSE_FLAG_UNUSED,
 	PR_BADCLUS_ADD,
+	PR_EXTEND_FILE_INDEX_MISSING,
 } problem_code_t;
 
 typedef struct problem_context {

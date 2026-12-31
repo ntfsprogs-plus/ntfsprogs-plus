@@ -2091,6 +2091,87 @@ class JournalTests(unittest.TestCase):
         record = self.image.record(objid)
         self.assertEqual(bytes(record[value:value + 8]), bitmap)
 
+    def record_names(self, number):
+        record = self.image.record(number)
+        names = []
+        for offset, typ, _ in self.image.attrs(record):
+            if typ == 0x30:
+                value = offset + fixtures.u16(record, offset + 20)
+                length = record[value + 64]
+                name = bytes(record[value + 66:value + 66 + 2 * length]).decode("utf-16le")
+                names.append((fixtures.u64(record, value) & ((1 << 48) - 1), name,
+                              record[value + 65]))
+        return sorted(names)
+
+    def index_names(self, parent, number):
+        record = self.image.record(parent)
+        root = self.image.attr(record, 0x90, "$I30")
+        header = root + fixtures.u16(record, root + 20) + 16
+        entry = header + fixtures.u32(record, header)
+        end = header + fixtures.u32(record, header + 4)
+        names = []
+        while entry < end and not fixtures.u16(record, entry + 12) & 2:
+            if fixtures.u64(record, entry) & ((1 << 48) - 1) == number:
+                length = record[entry + 16 + 64]
+                key = entry + 16 + 66
+                names.append((parent, bytes(record[key:key + 2 * length]).decode("utf-16le"),
+                              record[entry + 16 + 65]))
+            entry += fixtures.u16(record, entry + 8)
+        return names
+
+    def names_fixture(self, names):
+        dirs = {}
+        number = None
+        for index, (folder, name, space, *rename) in enumerate(names):
+            if folder not in dirs:
+                dirs[folder] = int(self.fixture_operation("--mkdir", self.path, 5, folder))
+            if number is None:
+                number = int(self.fixture_operation("--mkfile", self.path, dirs[folder], name))
+            else:
+                self.fixture_operation("--link", self.path, number, dirs[folder], name)
+            self.fixture_operation("--setns", self.path, number, dirs[folder], name, space,
+                                   *rename)
+        return number, dirs
+
+    def assert_names_repaired(self, names, expected, message):
+        number, dirs = self.names_fixture(names)
+        self.assertIn(message, self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        expected = sorted((dirs[folder], name, space) for folder, name, space in expected)
+        self.assertEqual(self.record_names(number), expected)
+        listed = sorted(sum((self.index_names(parent, number) for parent in dirs.values()), []))
+        self.assertEqual(listed, expected)
+        self.assertEqual(fixtures.u16(self.image.record(number), 18), len(expected))
+        for parent, name, space in expected:
+            if space != 2:
+                self.fixture_operation("--delete", self.path, number, parent, name)
+        self.result(0, "-n")
+        self.assertFalse(fixtures.u16(self.image.record(number), 22) & 1)
+
+    def test_win32_name_without_dos_name_becomes_posix(self):
+        self.assert_names_repaired([("d", "Long File Name.txt", 1)],
+                                   [("d", "Long File Name.txt", 0)], "has no DOS name")
+
+    def test_dos_name_without_win32_name_becomes_win32_and_dos(self):
+        self.assert_names_repaired([("d", "SHORT.TXT", 2)],
+                                   [("d", "SHORT.TXT", 3)], "has no Win32 name")
+
+    def test_dos_name_in_other_directory_is_removed(self):
+        self.assert_names_repaired([("a", "Long File Name.txt", 1), ("b", "LONGFI~1.TXT", 2)],
+                                   [("a", "Long File Name.txt", 0)],
+                                   "is not in the directory of its Win32 name")
+
+    def test_extra_dos_name_is_removed(self):
+        self.assert_names_repaired([("d", "Long File Name.txt", 1), ("e", "LONGFI~2.TXT", 2),
+                                    ("d", "LONGFI~1.TXT", 2)],
+                                   [("d", "Long File Name.txt", 1), ("d", "LONGFI~1.TXT", 2)],
+                                   "has more than one DOS name")
+
+    def test_identical_dos_and_win32_names_are_merged(self):
+        self.assert_names_repaired([("d", "SAME.TXT", 1), ("d", "SAME.TXU", 2, "SAME.TXT")],
+                                   [("d", "SAME.TXT", 3)], "are identical")
+
     def filename_parents(self, number):
         record = self.image.record(number)
         parents = []

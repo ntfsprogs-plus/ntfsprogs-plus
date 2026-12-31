@@ -15,6 +15,7 @@
 #include "journal_replay.h"
 #include "unistr.h"
 #include "object_id.h"
+#include "index.h"
 
 static struct ntfs_device_operations *original_ops;
 static struct ntfs_device_operations fault_ops;
@@ -98,7 +99,7 @@ static int fixture_name(int argc, char **argv)
 	ntfs_inode *dir = NULL, *ni = NULL;
 	ntfschar *name = NULL;
 	int length, ret = -1;
-	BOOL create = !strcmp(argv[1], "--mkdir");
+	BOOL create = strcmp(argv[1], "--link");
 
 	if (!vol)
 		return 2;
@@ -109,7 +110,8 @@ static int fixture_name(int argc, char **argv)
 	if (!dir)
 		goto out;
 	if (create) {
-		ni = ntfs_create(dir, const_cpu_to_le32(0), name, length, S_IFDIR);
+		ni = ntfs_create(dir, const_cpu_to_le32(0), name, length,
+				strcmp(argv[1], "--mkdir") ? S_IFREG : S_IFDIR);
 		if (!ni)
 			goto out;
 		printf("%"PRIu64"\n", ni->mft_no);
@@ -160,6 +162,79 @@ static int fixture_files(char **argv)
 	}
 	ret = 0;
 out:
+	if (ntfs_inode_close(dir))
+		ret = -1;
+	errno = 0;
+	if (ntfs_umount(vol, FALSE))
+		ret = -1;
+	return ret ? 1 : 0;
+}
+
+static int fixture_namespace(int argc, char **argv)
+{
+	ntfs_volume *vol = ntfs_mount(argv[2], 0);
+	ntfs_inode *dir = NULL, *ni = NULL;
+	ntfs_attr_search_ctx *ctx = NULL;
+	ntfs_index_context *ictx = NULL;
+	ntfschar *name = NULL, *rename = NULL;
+	FILE_NAME_ATTR *fn = NULL;
+	int length, ret = -1;
+
+	if (!vol)
+		return 2;
+	length = ntfs_mbstoucs(argv[5], &name);
+	ni = ntfs_inode_open(vol, strtoull(argv[3], NULL, 10));
+	dir = ntfs_inode_open(vol, strtoull(argv[4], NULL, 10));
+	if (length <= 0 || !ni || !dir)
+		goto out;
+	if (!strcmp(argv[1], "--delete")) {
+		ret = ntfs_delete(vol, NULL, ni, dir, name, length);
+		ni = dir = NULL;
+		goto out;
+	}
+	if (argc == 8 && ntfs_mbstoucs(argv[7], &rename) != length)
+		goto out;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		goto out;
+	while (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0, CASE_SENSITIVE,
+				0, NULL, 0, ctx)) {
+		fn = (FILE_NAME_ATTR *)((u8 *)ctx->attr +
+				le16_to_cpu(ctx->attr->value_offset));
+		if (MREF_LE(fn->parent_directory) == dir->mft_no &&
+				fn->file_name_length == length &&
+				!memcmp(fn->file_name, name, length * sizeof(ntfschar)))
+			break;
+		fn = NULL;
+	}
+	ictx = ntfs_index_ctx_get(dir, NTFS_INDEX_I30, 4);
+	if (!fn || !ictx || ntfs_index_lookup(fn, sizeof(*fn), ictx) ||
+			MREF_LE(ictx->entry->indexed_file) != ni->mft_no)
+		goto out;
+	if (!strcmp(argv[1], "--unname")) {
+		ret = ntfs_index_rm(ictx) || ntfs_attr_record_rm(ctx);
+		ntfs_inode_mark_dirty(dir);
+		goto out;
+	}
+	fn->file_name_type = strtoul(argv[6], NULL, 0);
+	ictx->entry->key.file_name.file_name_type = fn->file_name_type;
+	if (rename) {
+		memcpy(fn->file_name, rename, length * sizeof(ntfschar));
+		memcpy(ictx->entry->key.file_name.file_name, rename,
+				length * sizeof(ntfschar));
+	}
+	ntfs_index_entry_mark_dirty(ictx);
+	ntfs_inode_mark_dirty(ctx->ntfs_ino);
+	ret = 0;
+out:
+	if (ictx)
+		ntfs_index_ctx_put(ictx);
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	free(name);
+	free(rename);
+	if (ntfs_inode_close(ni))
+		ret = -1;
 	if (ntfs_inode_close(dir))
 		ret = -1;
 	errno = 0;
@@ -302,9 +377,15 @@ int main(int argc, char **argv)
 	ntfs_volume *vol;
 	int ret;
 
-	if ((argc == 5 && !strcmp(argv[1], "--mkdir")) ||
+	if ((argc == 5 && (!strcmp(argv[1], "--mkdir") ||
+				!strcmp(argv[1], "--mkfile"))) ||
 			(argc == 6 && !strcmp(argv[1], "--link")))
 		return fixture_name(argc, argv);
+	if ((argc == 7 || argc == 8) && !strcmp(argv[1], "--setns"))
+		return fixture_namespace(argc, argv);
+	if (argc == 6 && (!strcmp(argv[1], "--delete") ||
+				!strcmp(argv[1], "--unname")))
+		return fixture_namespace(argc, argv);
 	if (argc == 6 && !strcmp(argv[1], "--files"))
 		return fixture_files(argv);
 	if (argc == 5 && !strcmp(argv[1], "--extent"))

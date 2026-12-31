@@ -1106,6 +1106,30 @@ class JournalTests(unittest.TestCase):
         self.assertIn("Scan mft", output)
         self.result(0, "-n")
 
+    def logfile_major(self):
+        self.image = fixtures.Image(self.path)
+        runs, _ = self.image.data_stream(self.image.record(2))
+        page = self.image.read_stream(runs, 0, 32)
+        return page[:4], struct.unpack_from("<h", page, 28)[0]
+
+    def test_version_2_logfile_is_reset(self):
+        for case in ("clean", "replayed"):
+            with self.subTest(case=case):
+                self.setUp()
+                if case == "clean":
+                    journal = Journal(self.image, major=2)
+                    lsn = journal.lsn(journal.first)
+                    for copy in (0, 1):
+                        journal.restart(copy, lsn, lsn, lsn, clean=True)
+                else:
+                    self.sizes_fixture(major=2)
+                self.assertEqual(self.logfile_major(), (b"RSTR", 2))
+                output = self.result(1, "-y")
+                if case == "clean":
+                    self.assertIn("version 2.0", output)
+                self.assertNotEqual(self.logfile_major()[1], 2)
+                self.result(0, "-n")
+
     def test_relative_data_opcodes_are_ignored_in_redo_and_undo(self):
         for opcode in (0x23, 0x24):
             for undo in (False, True):

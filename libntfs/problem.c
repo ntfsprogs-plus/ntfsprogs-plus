@@ -506,6 +506,10 @@ static struct ntfs_problem problem_table[] = {
 		"Inode(@In): record is in use but its MFT bitmap bit is clear. Set it",
 		PR_PREEN_NOMSG,
 	},
+	{ PR_LOGFILE_V2_RESET,
+		"$LogFile uses version 2.0, which Linux drivers cannot read. Reset it",
+		PR_PREEN_NOMSG,
+	},
 	{ 0, },
 };
 

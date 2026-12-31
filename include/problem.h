@@ -171,6 +171,7 @@ typedef enum {
 	PR_MFTMIRR_DATA_MISPLACED,
 	PR_FN_NAME_DUPLICATE,
 	PR_MFT_BITMAP_BIT_CLEAR,
+	PR_LOGFILE_V2_RESET,
 } problem_code_t;
 
 typedef struct problem_context {

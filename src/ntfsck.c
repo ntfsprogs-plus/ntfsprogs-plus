@@ -11988,6 +11988,42 @@ static BOOL ntfsck_repair_enabled(void)
 }
 
 /* The normal fsck mount can repair metadata before returning a volume. */
+static BOOL ntfsck_lacks_ntfs_signature(const char *path)
+{
+#ifndef NO_NTFS_DEVICE_DEFAULT_IO_OPS
+	struct ntfs_device *dev;
+	s64 sectors;
+	s32 size;
+	u8 *buf;
+	BOOL lacks = FALSE;
+
+	dev = ntfs_device_alloc(path, 0, &ntfs_device_default_io_ops, NULL);
+	if (!dev)
+		return FALSE;
+	if (dev->d_ops->open(dev, O_RDONLY)) {
+		ntfs_device_free(dev);
+		return FALSE;
+	}
+	size = ntfs_device_sector_size_get(dev);
+	if (size <= 0)
+		size = 512;
+	sectors = ntfs_device_size_get(dev, size);
+	buf = ntfs_malloc(size);
+	if (buf && sectors > 1 &&
+			ntfs_pread(dev, 0, size, buf) == size &&
+			memcmp(buf + 3, "NTFS    ", 8) &&
+			ntfs_pread(dev, (sectors - 1) * size, size, buf) == size &&
+			memcmp(buf + 3, "NTFS    ", 8))
+		lacks = TRUE;
+	free(buf);
+	dev->d_ops->close(dev);
+	ntfs_device_free(dev);
+	return lacks;
+#else
+	return FALSE;
+#endif
+}
+
 static int ntfsck_check_hibernation_before_mount(const char *path)
 {
 #ifndef NO_NTFS_DEVICE_DEFAULT_IO_OPS
@@ -17346,6 +17382,11 @@ conflict_option:
 		 */
 		ntfs_log_perror("Failed to determine whether %s is mounted",
 				path);
+		return RETURN_OPERATIONAL_ERROR;
+	}
+
+	if (ntfsck_lacks_ntfs_signature(path)) {
+		ntfs_log_error("%s does not contain an NTFS filesystem.\n", path);
 		return RETURN_OPERATIONAL_ERROR;
 	}
 

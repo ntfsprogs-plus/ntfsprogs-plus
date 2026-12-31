@@ -280,6 +280,24 @@ class RepairTests(unittest.TestCase):
             value = record[offset + u16(record, offset + 20) + number // 8]
         return bool(value & (1 << (number % 8)))
 
+    def test_device_without_ntfs_is_refused(self):
+        fat = bytearray(512)
+        fat[0:3] = b"\xeb\x3c\x90"
+        fat[3:11] = b"MSDOS5.0"
+        fat[510:512] = b"\x55\xaa"
+        for case, sector in (("blank", bytes(512)), ("fat", bytes(fat))):
+            with self.subTest(case=case):
+                with self.image.open("wb") as stream:
+                    stream.truncate(16 << 20)
+                    stream.write(sector)
+                before = hashlib.sha256(self.image.read_bytes()).digest()
+                for args in (("-n",), ("-a", "-f")):
+                    output = self.check_result(command("ntfsck", *args, self.image),
+                                               8)
+                    self.assertIn("does not contain an NTFS filesystem", output)
+                    self.assertNotIn("Fix it?", output)
+                self.assertEqual(hashlib.sha256(self.image.read_bytes()).digest(), before)
+
     def test_recoverable_mft_fixup_keeps_file_and_clusters(self):
         payload = bytes(range(256)) * 64
         for damage in ("fixup", "baad"):

@@ -471,6 +471,12 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_ATTR_NONRES_HEADER_CORRUPTED,
 		"Inode(@In:@At): non-resident attribute header is corrupted. Delete it",
 	},
+	{ PR_ATTR_DUPLICATE,
+		"Inode(@In:@At): attribute record is a duplicate of an earlier one. Delete it",
+	},
+	{ PR_MFT_ATTR_ORDER,
+		"Inode(@In:@At): attribute records are out of order. Sort them",
+	},
 	{ 0, },
 };
 

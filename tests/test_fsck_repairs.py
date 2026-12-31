@@ -447,6 +447,50 @@ class RepairTests(unittest.TestCase):
                 self.assertEqual(result.stdout, b"")
                 self.check_only(0)
 
+    def insert_attr_copy(self, fixture, record, attr_type=0x80):
+        offset = fixture.attr(record, attr_type)
+        copy = bytearray(record[offset:offset + u32(record, offset + 4)])
+        struct.pack_into("<H", copy, 14, u16(record, 40))
+        struct.pack_into("<H", record, 40, u16(record, 40) + 1)
+        end = u32(record, 24) - 8
+        record[end:end + len(copy) + 8] = copy + b"\xff\xff\xff\xff\0\0\0\0"
+        struct.pack_into("<I", record, 24, end + len(copy) + 8)
+
+    def test_duplicate_attribute_is_deleted(self):
+        fixture, number = self.add_file("dup.bin", b"dup payload")
+        record = fixture.record(number)
+        self.insert_attr_copy(fixture, record)
+        fixture.write_record(number, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        record = Image(self.image).record(number)
+        self.assertEqual([typ for _, typ, _ in Image.attrs(record)],
+                         [0x10, 0x30, 0x50, 0x80])
+        result = command("ntfscat", self.image, "/dup.bin")
+        self.check_result(result, 0)
+        self.assertEqual(result.stdout, b"dup payload")
+        self.check_only(0)
+
+    def test_unordered_attributes_are_sorted(self):
+        fixture, number = self.add_file("order.bin", b"order payload")
+        record = fixture.record(number)
+        start = u16(record, 20)
+        parts = [bytes(record[offset:offset + u32(record, offset + 4)])
+                 for offset, _, _ in Image.attrs(record)]
+        parts[2], parts[3] = parts[3], parts[2]
+        blob = b"".join(parts)
+        record[start:start + len(blob)] = blob
+        fixture.write_record(number, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        record = Image(self.image).record(number)
+        self.assertEqual([typ for _, typ, _ in Image.attrs(record)],
+                         [0x10, 0x30, 0x50, 0x80])
+        result = command("ntfscat", self.image, "/order.bin")
+        self.check_result(result, 0)
+        self.assertEqual(result.stdout, b"order payload")
+        self.check_only(0)
+
     def test_missing_directory_index_bitmap_is_recreated(self):
         fixture, _ = self.add_file("kept.bin", b"kept")
         record = fixture.record(5)

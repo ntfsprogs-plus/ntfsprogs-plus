@@ -58,6 +58,7 @@
 #include "lcnalloc.h"
 #include "mft.h"
 #include "logging.h"
+#include "unistr.h"
 #include "misc.h"
 #include "lib_utils.h"
 
@@ -302,6 +303,114 @@ static BOOL ntfs_mft_attr_badly_linked(const ATTR_RECORD *a, s32 space)
 		 alen < offsetof(ATTR_RECORD, non_resident_end));
 }
 
+static int ntfs_mft_attr_cmp(const ntfs_volume *vol, const ATTR_RECORD *x,
+		const ATTR_RECORD *y)
+{
+	s64 vx, vy;
+	int rc;
+
+	if (x->type != y->type)
+		return le32_to_cpu(x->type) < le32_to_cpu(y->type) ? -1 : 1;
+	rc = ntfs_names_full_collate(
+			(ntfschar *)((u8 *)x + le16_to_cpu(x->name_offset)),
+			x->name_length,
+			(ntfschar *)((u8 *)y + le16_to_cpu(y->name_offset)),
+			y->name_length, IGNORE_CASE, vol->upcase,
+			vol->upcase_len);
+	if (rc)
+		return rc;
+	vx = x->non_resident ? sle64_to_cpu(x->lowest_vcn) : 0;
+	vy = y->non_resident ? sle64_to_cpu(y->lowest_vcn) : 0;
+	return vx < vy ? -1 : vx > vy;
+}
+
+static void ntfs_mft_check_attr_layout(ntfs_volume *vol, const MFT_REF mref,
+		MFT_RECORD *m, u32 *end, u32 *biu, problem_context_t *pctx,
+		BOOL *fixed)
+{
+	u32 start = le16_to_cpu(m->attrs_offset);
+	u32 *offs, off, alen, n = 0, i, j, k;
+	ATTR_RECORD *a, *b;
+	u8 *tmp;
+
+	if (!vol->upcase)
+		return;
+	offs = ntfs_malloc((vol->mft_record_size / 24 + 1) * sizeof(*offs));
+	if (!offs)
+		return;
+	for (off = start; off < *end; off += le32_to_cpu(a->length)) {
+		a = (ATTR_RECORD *)((u8 *)m + off);
+		if ((u32)le16_to_cpu(a->name_offset) +
+				a->name_length * sizeof(ntfschar) >
+				le32_to_cpu(a->length))
+			goto out;
+		offs[n++] = off;
+	}
+
+	for (i = 1; i < n; i++) {
+		a = (ATTR_RECORD *)((u8 *)m + offs[i]);
+		if (a->type == AT_FILE_NAME)
+			continue;
+		for (j = 0; j < i; j++) {
+			b = (ATTR_RECORD *)((u8 *)m + offs[j]);
+			if (!ntfs_mft_attr_cmp(vol, a, b))
+				break;
+		}
+		if (j == i || !ntfs_fsck_first_report(vol, MREF(mref),
+					FSCK_REPORT_ATTR_DUP))
+			continue;
+		pctx->a = a;
+		fsck_err_found();
+		if (ntfs_fix_problem(vol, PR_ATTR_DUPLICATE, pctx)) {
+			alen = le32_to_cpu(a->length);
+			ntfs_mft_drop_attr(vol, m, offs[i], alen, biu);
+			*end -= alen;
+			for (k = i + 1; k < n; k++)
+				offs[k - 1] = offs[k] - alen;
+			n--;
+			i--;
+			*fixed = TRUE;
+			fsck_err_fixed();
+		}
+		pctx->a = NULL;
+	}
+
+	for (i = 1; i < n; i++)
+		if (ntfs_mft_attr_cmp(vol, (ATTR_RECORD *)((u8 *)m + offs[i - 1]),
+					(ATTR_RECORD *)((u8 *)m + offs[i])) > 0)
+			break;
+	if (i >= n || !ntfs_fsck_first_report(vol, MREF(mref),
+				FSCK_REPORT_ATTR_ORDER))
+		goto out;
+	pctx->a = (ATTR_RECORD *)((u8 *)m + offs[i]);
+	fsck_err_found();
+	if (!ntfs_fix_problem(vol, PR_MFT_ATTR_ORDER, pctx))
+		goto out;
+	tmp = ntfs_malloc(*end - start);
+	if (!tmp)
+		goto out;
+	for (i = 1; i < n; i++) {
+		off = offs[i];
+		for (j = i; j > 0 && ntfs_mft_attr_cmp(vol,
+					(ATTR_RECORD *)((u8 *)m + offs[j - 1]),
+					(ATTR_RECORD *)((u8 *)m + off)) > 0; j--)
+			offs[j] = offs[j - 1];
+		offs[j] = off;
+	}
+	for (i = 0, k = 0; i < n; i++) {
+		alen = le32_to_cpu(((ATTR_RECORD *)((u8 *)m + offs[i]))->length);
+		memcpy(tmp + k, (u8 *)m + offs[i], alen);
+		k += alen;
+	}
+	memcpy((u8 *)m + start, tmp, k);
+	free(tmp);
+	*fixed = TRUE;
+	fsck_err_fixed();
+out:
+	pctx->a = NULL;
+	free(offs);
+}
+
 static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 		MFT_RECORD *m, BOOL write_fixed)
 {
@@ -326,6 +435,7 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 	BOOL saw_attr = FALSE;
 	BOOL saw_i30_index = FALSE;
 	BOOL saw_unnamed_data = FALSE;
+	BOOL fix_attrs;
 	problem_context_t pctx = {0, };
 
 	if (is_fsck && mref <= FILE_MFTMirr)
@@ -434,11 +544,15 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 	if (!NVolNoFixupWarn(vol)) {
 		space = vol->mft_record_size - offset;
 		a = (ATTR_RECORD*)((char*)m + offset);
+		fix_attrs = NVolFsck(vol) && (m->flags & MFT_RECORD_IN_USE);
 
 		/* check all attributes inconsistency */
 		while ((space >= (s32)offsetof(ATTR_RECORD, resident_end)) &&
 				(a->type != AT_END)) {
-			if (NVolFsck(vol) && ntfs_mft_attr_badly_linked(a, space)) {
+			if (fix_attrs && ntfs_mft_attr_badly_linked(a, space)) {
+				if (!ntfs_fsck_first_report(vol, MREF(mref),
+							FSCK_REPORT_ATTR_CHAIN))
+					goto err_out;
 				pctx.a = a;
 				fsck_err_found();
 				if (!ntfs_fix_problem(vol, PR_MFT_ATTR_BADLY_LINKED,
@@ -487,9 +601,12 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 				continue;
 			}
 
-			if (NVolFsck(vol) && ntfs_mft_nonres_header_bad(a)) {
+			if (fix_attrs && ntfs_mft_nonres_header_bad(a)) {
 				u32 alen = le32_to_cpu(a->length);
 
+				if (!ntfs_fsck_first_report(vol, MREF(mref),
+							FSCK_REPORT_ATTR_CHAIN))
+					goto err_out;
 				pctx.a = a;
 				fsck_err_found();
 				if (!ntfs_fix_problem(vol, PR_ATTR_NONRES_HEADER_CORRUPTED,
@@ -541,8 +658,11 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 			goto err_out;
 		}
 
-		if (NVolFsck(vol) && a->type != AT_END &&
+		if (fix_attrs && a->type != AT_END &&
 				space >= 8) {
+			if (!ntfs_fsck_first_report(vol, MREF(mref),
+						FSCK_REPORT_ATTR_CHAIN))
+				goto err_out;
 			pctx.a = a;
 			fsck_err_found();
 			if (!ntfs_fix_problem(vol, PR_MFT_ATTR_BADLY_LINKED, &pctx))
@@ -558,6 +678,11 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 		 * +8 mean the attribute terminator.
 		 */
 		if (a->type == AT_END) {
+			if (fix_attrs) {
+				ntfs_mft_check_attr_layout(vol, mref, m, &offset,
+						&biu, &pctx, &fixed);
+				a = (ATTR_RECORD *)((u8 *)m + offset);
+			}
 			current_flags = le16_to_cpu(m->flags);
 			expected_flags = current_flags & le16_to_cpu(MFT_RECORD_IN_USE);
 			/* IS_4 and IS_VIEW_INDEX cannot be derived from attributes; carry as-is */

@@ -5772,6 +5772,90 @@ out:
 	return ret;
 }
 
+static void ntfsck_reload_data_size(ntfs_inode *ni)
+{
+	ntfs_attr *na;
+
+	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+	if (!na)
+		return;
+	ni->data_size = na->data_size;
+	if (na->data_flags & (ATTR_IS_COMPRESSED | ATTR_IS_SPARSE))
+		ni->allocated_size = na->compressed_size;
+	else
+		ni->allocated_size = na->allocated_size;
+	ntfs_attr_close(na);
+}
+
+struct ntfsck_al_find {
+	ATTR_LIST_ENTRY *ale;
+	BOOL found;
+};
+
+static BOOL ntfsck_al_find_cb(ATTR_RECORD *a, u32 offset, void *priv)
+{
+	struct ntfsck_al_find *f = priv;
+	ATTR_LIST_ENTRY *ale = f->ale;
+	s64 vcn = a->non_resident ? sle64_to_cpu(a->lowest_vcn) : 0;
+
+	(void)offset;
+	if (a->type != ale->type || a->instance != ale->instance ||
+			vcn != sle64_to_cpu(ale->lowest_vcn) ||
+			a->name_length != ale->name_length ||
+			(u32)le16_to_cpu(a->name_offset) +
+			a->name_length * sizeof(ntfschar) > le32_to_cpu(a->length) ||
+			memcmp((u8 *)a + le16_to_cpu(a->name_offset),
+				(u8 *)ale + ale->name_offset,
+				a->name_length * sizeof(ntfschar)))
+		return TRUE;
+	f->found = TRUE;
+	return FALSE;
+}
+
+static int ntfsck_check_attr_list_targets(ntfs_inode *ni)
+{
+	ntfs_volume *vol = ni->vol;
+	ATTR_LIST_ENTRY *ale = (ATTR_LIST_ENTRY *)ni->attr_list;
+	u8 *al_end = ni->attr_list + ni->attr_list_size;
+	MFT_RECORD *buf = NULL, *m;
+	u64 buf_no = 0, mft_no;
+	struct ntfsck_al_find f;
+	int ret = STATUS_OK;
+	int i;
+
+	while ((u8 *)ale + sizeof(ATTR_LIST_ENTRY) <= al_end &&
+			le16_to_cpu(ale->length) &&
+			(u8 *)ale + le16_to_cpu(ale->length) <= al_end) {
+		mft_no = MREF_LE(ale->mft_reference);
+		m = NULL;
+		if (mft_no == ni->mft_no)
+			m = ni->mrec;
+		for (i = 0; !m && i < ni->nr_extents; i++)
+			if (ni->extent_nis[i]->mft_no == mft_no)
+				m = ni->extent_nis[i]->mrec;
+		if (!m && buf && buf_no == mft_no)
+			m = buf;
+		if (!m) {
+			if (ntfs_file_record_read(vol, mft_no, &buf, NULL)) {
+				ret = STATUS_ERROR;
+				break;
+			}
+			buf_no = mft_no;
+			m = buf;
+		}
+		f.ale = ale;
+		f.found = FALSE;
+		ntfsck_walk_raw_record(vol, m, ntfsck_al_find_cb, &f);
+		if (!f.found) {
+			ret = STATUS_ERROR;
+			break;
+		}
+		ale = (ATTR_LIST_ENTRY *)((u8 *)ale + le16_to_cpu(ale->length));
+	}
+	free(buf);
+	return ret;
+}
+
 static int ntfsck_check_attr_list(ntfs_inode *ni)
 {
 	ntfs_attr_search_ctx *ctx;
@@ -5794,6 +5878,8 @@ static int ntfsck_check_attr_list(ntfs_inode *ni)
 	ret = _ntfsck_check_attr_list_type(ctx);
 	/* Drop the search context before the rebuild rewrites the list. */
 	ntfs_attr_put_search_ctx(ctx);
+	if (ret == STATUS_OK)
+		ret = ntfsck_check_attr_list_targets(ni);
 
 	if (ret != STATUS_OK) {
 		/*
@@ -5811,6 +5897,7 @@ static int ntfsck_check_attr_list(ntfs_inode *ni)
 				!ntfs_inode_attach_all_extents(ni) &&
 				!ntfsck_rebuild_attr_list(ni)) {
 			fsck_err_fixed();
+			ntfsck_reload_data_size(ni);
 			ret = STATUS_OK;
 		}
 	}

@@ -846,6 +846,33 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(result.stdout, bytes(4096))
         self.check_only(0)
 
+    def break_root_index_entry(self):
+        fixture = Image(self.image)
+        record = fixture.record(5)
+        offset = fixture.attr(record, 0x90, "$I30")
+        value = offset + u16(record, offset + 20)
+        entry = value + 16 + u32(record, value + 16)
+        struct.pack_into("<H", record, entry + 8, 0x3000)
+        fixture.write_record(5, record)
+
+    def test_hibernation_found_without_root_index(self):
+        for hibernated in (True, False):
+            with self.subTest(hibernated=hibernated):
+                shutil.copyfile(self.pristine, self.image)
+                if hibernated:
+                    self.hibernated_fixture()
+                else:
+                    self.add_file("kept.bin", b"kept")
+                self.break_root_index_entry()
+                if hibernated:
+                    before = hashlib.sha256(self.image.read_bytes()).digest()
+                    output = self.check_result(command("ntfsck", "-a", self.image), 8)
+                    self.assertIn("Windows is hibernated", output)
+                    self.assertEqual(hashlib.sha256(self.image.read_bytes()).digest(), before)
+                else:
+                    self.check_result(command("ntfsck", "-a", self.image), 1)
+                    self.check_only(0)
+
     def test_unreadable_bootstrap_requires_force(self):
         fixture = Image(self.image)
         fixture.write(3, b"BADFS   ")

@@ -162,6 +162,7 @@ typedef enum {
 	PR_ATTR_NONRES_HEADER_CORRUPTED,
 	PR_ATTR_DUPLICATE,
 	PR_MFT_ATTR_ORDER,
+	PR_ATTR_NAME_NUL,
 } problem_code_t;
 
 typedef struct problem_context {

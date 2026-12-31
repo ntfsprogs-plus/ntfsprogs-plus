@@ -2372,6 +2372,36 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(run.stdout, b"dup extent data")
         self.result(0, "-n")
 
+    def test_file_name_with_nul_is_removed(self):
+        for extent in (False, True):
+            with self.subTest(extent=extent):
+                self.setUp()
+                source = self.directory / "nul-name.bin"
+                source.write_bytes(b"nul name data")
+                run = fixtures.command("ntfscp", self.path, source, "/nul-name.bin")
+                self.assertEqual(run.returncode, 0, (run.stdout + run.stderr).decode())
+                self.image = fixtures.Image(self.path)
+                number = self.image.find("nul-name.bin")
+                self.fixture_operation("--link", self.path, number, 5, "kept-name.bin")
+                if extent:
+                    self.fixture_operation("--extent", self.path, number, "0x80")
+                record = self.image.record(number)
+                for offset, typ, _ in self.image.attrs(record):
+                    value = offset + fixtures.u16(record, offset + 20)
+                    if typ == 0x30 and record[value + 66:value + 68] == b"n\0":
+                        record[value + 68:value + 70] = b"\0\0"
+                self.image.write_record(number, record)
+                self.result(4, "-n")
+                self.result(1)
+                record = self.image.record(number)
+                self.assertEqual(fixtures.u16(record, 18), 1)
+                self.assertEqual(self.image.find("kept-name.bin"), number)
+                run = fixtures.command("ntfscat", self.path, "/kept-name.bin")
+                self.assertEqual(run.stdout, b"nul name data")
+                run = fixtures.command("ntfsls", self.path)
+                self.assertNotIn(b"nul-name", run.stdout)
+                self.result(0, "-n")
+
     def test_base_mft_flags_still_derived_from_attributes(self):
         for directory in (False, True):
             with self.subTest(directory=directory):

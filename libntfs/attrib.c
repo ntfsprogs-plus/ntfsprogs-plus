@@ -3586,7 +3586,7 @@ int ntfs_attr_inconsistent(ntfs_volume *vol, ATTR_RECORD *a,
 	INDEX_ROOT *ir;
 	ATTR_RECORD *mod_a = (ATTR_RECORD *)a;
 	u64 inum;
-	int ret;
+	int ret, i;
 	BOOL is_fsck = NVolFsck(vol);
 	problem_context_t pctx = {0, };
 
@@ -3789,6 +3789,17 @@ int ntfs_attr_inconsistent(ntfs_volume *vol, ATTR_RECORD *a,
 							> le32_to_cpu(a->value_length))) {
 					ntfs_log_error("Corrupt file name"
 							" attribute in MFT record %lld.\n",
+							(long long)inum);
+					errno = EIO;
+					ret = -1;
+				}
+
+				for (i = 0; !ret && NVolFsck(vol) &&
+						i < fn->file_name_length; i++) {
+					if (fn->file_name[i])
+						continue;
+					ntfs_log_error("File name in MFT record %lld"
+							" contains a NUL character.\n",
 							(long long)inum);
 					errno = EIO;
 					ret = -1;

@@ -408,6 +408,30 @@ class RepairTests(unittest.TestCase):
         self.assertNotIn(0x1100, [typ for _, typ, _ in repaired.attrs(record)])
         self.check_only(0)
 
+    def test_zero_attribute_type_is_deleted(self):
+        fixture, number = self.add_file("zero.bin", b"resident payload")
+        record = fixture.record(number)
+        struct.pack_into("<I", record, fixture.attr(record), 0)
+        fixture.write_record(number, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        record = Image(self.image).record(number)
+        self.assertEqual([typ for _, typ, _ in Image.attrs(record)],
+                         [0x10, 0x30, 0x50, 0x80])
+        self.check_only(0)
+
+    def test_zeroed_attribute_area_is_not_truncated(self):
+        fixture, number = self.add_file("free.bin", b"free payload")
+        self.check_result(command("ntfsck", "-a", self.image), 0)
+        record = fixture.record(number)
+        start = u16(record, 20)
+        record[start:] = bytes(len(record) - start)
+        struct.pack_into("<H", record, 22, 0)
+        fixture.write_record(number, record)
+        result = command("ntfsck", "-a", self.image)
+        self.assertNotIn("bad length", (result.stdout + result.stderr).decode())
+        self.assertEqual(u16(Image(self.image).record(number), 22), 0)
+
     def test_badly_linked_attribute_is_truncated(self):
         for length in (0, 0x1004, 0x10000):
             with self.subTest(length=length):

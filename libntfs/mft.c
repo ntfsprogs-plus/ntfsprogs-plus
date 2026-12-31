@@ -599,7 +599,8 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 		/* check all attributes inconsistency */
 		while ((space >= (s32)offsetof(ATTR_RECORD, resident_end)) &&
 				(a->type != AT_END)) {
-			if (fix_attrs && ntfs_mft_attr_badly_linked(a, space)) {
+			if (fix_attrs && (saw_attr || a->type || a->length) &&
+					ntfs_mft_attr_badly_linked(a, space)) {
 				if (!ntfs_fsck_first_report(vol, MREF(mref),
 							FSCK_REPORT_ATTR_CHAIN))
 					goto err_out;
@@ -615,7 +616,8 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 				break;
 			}
 
-			if (ntfs_is_valid_attr_type(a) == FALSE) {
+			if (ntfs_is_valid_attr_type(a) == FALSE ||
+					(fix_attrs && a->type == AT_UNUSED)) {
 				u32 alen = le32_to_cpu(a->length);
 
 				if (a->type == AT_END || (alen & 7) ||
@@ -708,7 +710,7 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 			goto err_out;
 		}
 
-		if (fix_attrs && a->type != AT_END &&
+		if (fix_attrs && a->type != AT_END && (saw_attr || a->type) &&
 				space >= 8) {
 			if (!ntfs_fsck_first_report(vol, MREF(mref),
 						FSCK_REPORT_ATTR_CHAIN))

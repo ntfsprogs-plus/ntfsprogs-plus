@@ -3515,6 +3515,11 @@ int ntfs_journal_replay_prepare(ntfs_volume *vol, struct ntfs_journal_replay **r
 	if (!r->log_ni)
 		goto out;
 	r->log_na = ntfs_attr_open(r->log_ni, AT_DATA, AT_UNNAMED, 0);
+	if (!r->log_bootstrap && (r->log_na ? !NAttrNonResident(r->log_na) :
+				errno == ENOENT)) {
+		ret = 0;
+		goto out;
+	}
 	if (!r->log_na)
 		goto out;
 	if (replay_copy_logfile(r, r->log_na, &r->log_initial))

@@ -1724,6 +1724,19 @@ class JournalTests(unittest.TestCase):
                 self.assertEqual(fixtures.u16(self.image.record(base), 22), 0x3)
                 self.result(0, "-n")
 
+    def test_logfile_attribute_list_is_removed(self):
+        size = self.image.data_stream(self.image.record(2))[1]
+        self.fixture_operation("--extent", self.path, 2, "0x80")
+        self.assertIn("$LogFile $DATA is missing, resident or in an attribute list",
+                      self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        record = self.image.record(2)
+        self.assertNotIn(0x20, [typ for _, typ, _ in self.image.attrs(record)])
+        runs, actual = self.image.data_stream(record)
+        self.assertEqual(actual, size)
+        self.assertEqual(self.image.read_stream(runs, 0, size), b"\xff" * size)
+
     def test_attribute_list_extent_reference_is_repaired(self):
         payload = bytes(range(256)) * 16
         for damage in ("stale", "foreign"):

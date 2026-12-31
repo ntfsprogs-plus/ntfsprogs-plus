@@ -1181,6 +1181,39 @@ class RepairTests(unittest.TestCase):
                                                   4 * fixture.record_size), stale)
                 self.check_only(0)
 
+    def test_logfile_data_resident_or_missing(self):
+        for case in ("resident", "missing"):
+            with self.subTest(case=case):
+                shutil.copyfile(self.pristine, self.image)
+                fixture = Image(self.image)
+                record = fixture.record(2)
+                offset = fixture.attr(record)
+                runs = fixture.runs(record, offset)
+                size = u64(record, offset + 48)
+                instance = u16(record, offset + 14)
+                if case == "resident":
+                    self.resize_fixture_attr(record, offset, 32)
+                    struct.pack_into("<IIBBHHHIHBB", record, offset, 0x80, 32,
+                                     0, 0, 0x18, 0, instance, 8, 0x18, 0, 0)
+                else:
+                    self.resize_fixture_attr(record, offset, 0)
+                fixture.write_record(2, record)
+                self.copy_mirror_record(fixture, 2,
+                                        fixture.mirror_offset // fixture.cluster_size)
+                self.set_bitmap_clusters(
+                    fixture, [lcn + i for _, lcn, count in runs for i in range(count)],
+                    used=False)
+                output = self.check_only(4)
+                self.assertIn("$LogFile $DATA is missing, resident", output)
+                self.check_result(command("ntfsck", "-a", self.image), 1)
+                fixture = Image(self.image)
+                record = fixture.record(2)
+                offset = fixture.attr(record)
+                self.assertEqual(u64(record, offset + 48), size)
+                self.assertEqual(fixture.read_stream(fixture.runs(record, offset), 0, size),
+                                 b"\xff" * size)
+                self.check_only(0)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

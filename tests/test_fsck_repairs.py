@@ -660,6 +660,19 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(u32(record, value + 52), 0x100)
         self.check_only(0)
 
+    def test_streams_differing_in_case_are_kept(self):
+        fixture, number = self.add_file("streams.bin", b"main")
+        source = self.directory / "stream.bin"
+        for name, data in (("Foo", b"upper"), ("foo", b"lower")):
+            source.write_bytes(data)
+            self.check_result(command("ntfscp", "-N", name, self.image, source,
+                                      "/streams.bin"), 0)
+        self.check_only(0)
+        names = [stream for _, typ, stream in Image.attrs(Image(self.image).record(number))
+                 if typ == 0x80]
+        self.assertIn("Foo", names)
+        self.assertIn("foo", names)
+
     def test_primary_boot_jump_is_recovered_from_backup(self):
         fixture = Image(self.image)
         fixture.write(0, bytes(3))

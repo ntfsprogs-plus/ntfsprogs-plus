@@ -325,7 +325,7 @@ static int ntfs_mft_attr_cmp(const ntfs_volume *vol, const ATTR_RECORD *x,
 			(ntfschar *)((u8 *)x + le16_to_cpu(x->name_offset)),
 			x->name_length,
 			(ntfschar *)((u8 *)y + le16_to_cpu(y->name_offset)),
-			y->name_length, IGNORE_CASE, vol->upcase,
+			y->name_length, CASE_SENSITIVE, vol->upcase,
 			vol->upcase_len);
 	if (rc)
 		return rc;

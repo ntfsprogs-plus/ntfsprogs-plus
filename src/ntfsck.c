@@ -4773,6 +4773,10 @@ static runlist *ntfsck_decompose_runlist(ntfs_attr *na, BOOL *need_fix)
 			rl[0].lcn = LCN_ENOENT;
 			rl[0].length = 0;
 			na->rl = rl;
+			if (NInoAttrList(ni) && !ntfs_attr_lookup(na->type,
+						na->name, na->name_len,
+						CASE_SENSITIVE, 0, NULL, 0, actx))
+				*need_fix = TRUE;
 
 			goto out;
 		}

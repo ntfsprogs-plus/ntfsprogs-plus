@@ -517,6 +517,22 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 		}
 	}
 
+	if (NVolFsck(vol) && (m->flags & MFT_RECORD_IN_USE) &&
+			(vol->major_ver > 3 ||
+			 (vol->major_ver == 3 && vol->minor_ver)) &&
+			le16_to_cpu(m->usa_ofs) >= sizeof(MFT_RECORD) &&
+			!(MREF(mref) >> 32) &&
+			le32_to_cpu(m->mft_record_number) != MREF(mref) &&
+			ntfs_fsck_first_report(vol, MREF(mref),
+				FSCK_REPORT_MFT_NUMBER)) {
+		fsck_err_found();
+		if (ntfs_fix_problem(vol, PR_MFT_RECORD_NUMBER_MISMATCH, &pctx)) {
+			m->mft_record_number = cpu_to_le32(MREF(mref));
+			fixed = TRUE;
+			fsck_err_fixed();
+		}
+	}
+
 	/* check bytes_in_use is aligned */
 	biu = le32_to_cpu(m->bytes_in_use);
 	if (biu & 7) {

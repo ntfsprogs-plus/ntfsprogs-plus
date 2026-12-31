@@ -513,6 +513,20 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"main data")
         self.check_only(0)
 
+    def test_wrong_record_number_is_corrected(self):
+        fixture, number = self.add_file("number.bin", b"number payload")
+        record = fixture.record(number)
+        self.assertEqual(u32(record, 44), number)
+        struct.pack_into("<I", record, 44, number + 7)
+        fixture.write_record(number, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual(u32(Image(self.image).record(number), 44), number)
+        result = command("ntfscat", self.image, "/number.bin")
+        self.check_result(result, 0)
+        self.assertEqual(result.stdout, b"number payload")
+        self.check_only(0)
+
     def test_missing_directory_index_bitmap_is_recreated(self):
         fixture, _ = self.add_file("kept.bin", b"kept")
         record = fixture.record(5)

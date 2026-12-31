@@ -480,6 +480,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_ATTR_NAME_NUL,
 		"Inode(@In:@At): attribute name contains a NUL character. Delete the attribute",
 	},
+	{ PR_MFT_RECORD_NUMBER_MISMATCH,
+		"Inode(@In): MFT record stores a wrong record number. Correct it",
+	},
 	{ 0, },
 };
 

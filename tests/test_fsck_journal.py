@@ -1952,6 +1952,46 @@ class JournalTests(unittest.TestCase):
                 self.result(0, "-n")
                 self.assertEqual(self.listing("/dups"), ["f000", "f001", "f002"])
 
+    def test_duplicate_entries_of_a_deleted_file_are_all_removed(self):
+        number = int(self.fixture_operation("--mkdir", self.path, 5, "gone"))
+        files = [int(x) for x in self.fixture_operation("--files", self.path, number,
+                                                         "f", 3).split()]
+        record = self.image.record(number)
+        (first, length, _), (second, _, _), _ = self.root_entries(record)
+        record[second:second + length] = record[first:first + length]
+        self.image.write_record(number, record)
+        target = fixtures.u64(record, first) & ((1 << 48) - 1)
+        self.assertIn(target, files)
+        dead = self.image.record(target)
+        struct.pack_into("<H", dead, 22, fixtures.u16(dead, 22) & ~1)
+        struct.pack_into("<H", dead, 16, fixtures.u16(dead, 16) + 1)
+        self.image.write_record(target, dead)
+        fixtures.RepairTests.clear_mft_bitmap_bit(self, self.image, target)
+        self.result(4, "-n")
+        self.result(1)
+        self.result(0, "-n")
+        self.assertNotIn("f000", self.listing("/gone"))
+
+    def test_duplicate_removal_keeps_the_exact_entry(self):
+        number = int(self.fixture_operation("--mkdir", self.path, 5, "twins"))
+        self.fixture_operation("--files", self.path, number, "f", 3)
+        record = self.image.record(number)
+        (first, length, _), (second, _, _), _ = self.root_entries(record)
+        kept = bytes(record[first:first + length])
+        namespace = record[first + 16 + 65]
+        record[second:second + length] = kept
+        record[second + 16 + 65] = 2 if namespace != 2 else 1
+        self.image.write_record(number, record)
+        self.assertIn("two entries with the same key", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        record = self.image.record(number)
+        entries = [(offset, name) for offset, _, name in self.root_entries(record)
+                   if name == "f000"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(record[entries[0][0] + 16 + 65], namespace)
+        self.assertEqual(self.listing("/twins"), ["f000", "f001", "f002"])
+
     def test_missing_directory_index_root_is_created(self):
         for count in (3, 60):
             with self.subTest(count=count):

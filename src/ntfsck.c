@@ -275,6 +275,7 @@ struct ntfsck_deferred_index {
 	u64 allocated_size;
 	u64 data_size;
 	u32 data_len;
+	BOOL all_copies;
 	u8 data[];
 };
 
@@ -3825,6 +3826,7 @@ static struct ntfsck_deferred_index *ntfsck_new_index_repair(
 	repair->allocated_size = allocated_size;
 	repair->data_size = data_size;
 	repair->data_len = data_len;
+	repair->all_copies = FALSE;
 	if (data_len)
 		memcpy(repair->data, data, data_len);
 	return repair;
@@ -3846,7 +3848,7 @@ static int ntfsck_defer_index_repair(enum ntfsck_deferred_index_type type,
 	return STATUS_OK;
 }
 
-static BOOL ntfsck_duplicate_entry_queued(u64 parent_mft_no,
+static BOOL ntfsck_mark_duplicate_corrupt(u64 parent_mft_no,
 		le64 indexed_file, const void *data, u32 data_len)
 {
 	struct ntfs_list_head *pos;
@@ -3859,8 +3861,10 @@ static BOOL ntfsck_duplicate_entry_queued(u64 parent_mft_no,
 				repair->parent_mft_no == parent_mft_no &&
 				repair->indexed_file == indexed_file &&
 				repair->data_len == data_len &&
-				!memcmp(repair->data, data, data_len))
+				!memcmp(repair->data, data, data_len)) {
+			repair->all_copies = TRUE;
 			return TRUE;
+		}
 	}
 	return FALSE;
 }
@@ -8898,7 +8902,7 @@ remove_index:
 				ie_fn->file_name_length * sizeof(ntfschar) >
 				key_len)
 			key_len = 0;
-		if (key_len && ntfsck_duplicate_entry_queued(ictx->ni->mft_no,
+		if (key_len && ntfsck_mark_duplicate_corrupt(ictx->ni->mft_no,
 					ie->indexed_file, ie_fn, key_len))
 			return STATUS_OK;
 		fsck_err_found();
@@ -15475,47 +15479,96 @@ static void ntfsck_queue_orphan(u64 mft_no)
 	orphan_cnt++;
 }
 
+static INDEX_ENTRY *ntfsck_find_duplicate_entry(ntfs_volume *vol,
+		ntfs_index_context *ictx, struct ntfsck_deferred_index *repair,
+		FILE_NAME_ATTR *start, BOOL exact)
+{
+	FILE_NAME_ATTR *fn = (FILE_NAME_ATTR *)repair->data;
+	INDEX_ENTRY *ie;
+
+	if (ntfs_index_lookup(start, offsetof(FILE_NAME_ATTR, file_name) +
+				start->file_name_length * sizeof(ntfschar),
+				ictx) && errno != ENOENT)
+		return NULL;
+
+	for (ie = ictx->entry; ie; ie = ntfs_index_next(ie, ictx)) {
+		FILE_NAME_ATTR *ie_fn = &ie->key.file_name;
+		int cmp;
+
+		if (ie->ie_flags & INDEX_ENTRY_END)
+			continue;
+		cmp = ictx->collate(vol, fn, repair->data_len, &ie->key,
+				le16_to_cpu(ie->key_length));
+		if (cmp < 0)
+			break;
+		if (cmp || ie->indexed_file != repair->indexed_file)
+			continue;
+		if (!exact ||
+				(ie_fn->file_name_type == fn->file_name_type &&
+				 ie_fn->file_name_length == fn->file_name_length &&
+				 !memcmp(ie_fn->file_name, fn->file_name,
+					 fn->file_name_length * sizeof(ntfschar)))) {
+			ictx->entry = ie;
+			return ie;
+		}
+	}
+	return NULL;
+}
+
 static int ntfsck_remove_duplicate_entry(ntfs_volume *vol,
 		struct ntfsck_deferred_index *repair)
 {
 	ntfs_inode *parent_ni;
-	ntfs_index_context *ictx;
-	INDEX_ENTRY *ie;
+	ntfs_index_context *ictx = NULL;
+	FILE_NAME_ATTR *start;
 	BOOL linked = FALSE;
 	int ret = STATUS_ERROR;
+	int rm_ret, removed = 0;
+
+	start = ntfs_malloc(repair->data_len);
+	if (!start)
+		return STATUS_ERROR;
+	memcpy(start, repair->data, repair->data_len);
+	if (start->file_name_length)
+		start->file_name_length--;
 
 	parent_ni = ntfsck_open_inode(vol, repair->parent_mft_no);
 	if (!parent_ni)
-		return STATUS_ERROR;
+		goto free;
 	if (ntfs_inode_attach_all_extents(parent_ni))
 		goto close;
 	ictx = ntfs_index_ctx_get(parent_ni, NTFS_INDEX_I30, 4);
 	if (!ictx)
 		goto close;
-	if (ntfs_index_lookup(repair->data, repair->data_len, ictx))
-		goto put;
-	ie = ictx->entry;
-	if (ie->indexed_file != repair->indexed_file) {
-		ie = ntfs_index_next(ie, ictx);
-		if (!ie || ie->indexed_file != repair->indexed_file ||
-				ictx->collate(vol, repair->data, repair->data_len,
-					&ie->key, le16_to_cpu(ie->key_length)))
+	for (;;) {
+		ntfs_index_ctx_reinit(ictx);
+		if (!ntfsck_find_duplicate_entry(vol, ictx, repair, start, TRUE))
+			break;
+		rm_ret = ntfs_index_rm(ictx);
+		if (rm_ret == STATUS_KEEP_SEARCHING) {
+			ntfs_inode_mark_dirty(ictx->actx->ntfs_ino);
+			continue;
+		}
+		if (rm_ret != STATUS_OK)
 			goto put;
-		ictx->entry = ie;
+		ntfs_index_entry_mark_dirty(ictx);
+		removed++;
+		if (!repair->all_copies)
+			break;
 	}
-	if (ntfs_index_rm(ictx))
+	if (!removed)
 		goto put;
 	ntfs_inode_mark_dirty(parent_ni);
-	ntfs_index_entry_mark_dirty(ictx);
 	ret = STATUS_OK;
-
 	ntfs_index_ctx_reinit(ictx);
-	linked = !ntfs_index_lookup(repair->data, repair->data_len, ictx) &&
-			ictx->entry->indexed_file == repair->indexed_file;
+	linked = ntfsck_find_duplicate_entry(vol, ictx, repair, start,
+			FALSE) != NULL;
 put:
 	ntfs_index_ctx_put(ictx);
 close:
 	ntfsck_close_inode(parent_ni);
+free:
+	free(start);
 	if (!ret && !linked)
 		ntfsck_queue_orphan(MREF_LE(repair->indexed_file));
 	return ret;

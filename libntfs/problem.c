@@ -465,6 +465,12 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_QUOTA_OWNER_MISSING,
 		"Inode(@In): $Quota:$Q entry has no $O entry. Insert it",
 	},
+	{ PR_MFT_ATTR_BADLY_LINKED,
+		"Inode(@In:@At): attribute record has a bad length. Truncate the attribute records from it",
+	},
+	{ PR_ATTR_NONRES_HEADER_CORRUPTED,
+		"Inode(@In:@At): non-resident attribute header is corrupted. Delete it",
+	},
 	{ 0, },
 };
 

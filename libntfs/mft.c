@@ -255,6 +255,53 @@ int ntfs_mft_records_write(const ntfs_volume *vol, const MFT_REF mref,
  *		-1 with errno = EIO otherwise
  */
 
+static void ntfs_mft_drop_attr(ntfs_volume *vol, MFT_RECORD *m, u32 offset,
+		u32 alen, u32 *biu)
+{
+	u8 *a = (u8 *)m + offset;
+	u32 tail = vol->mft_record_size - offset - alen;
+
+	memmove(a, a + alen, tail);
+	memset(a + tail, 0, alen);
+	if (*biu >= offset + alen)
+		*biu -= alen;
+	m->bytes_in_use = cpu_to_le32(*biu);
+}
+
+static void ntfs_mft_truncate_attrs(MFT_RECORD *m, u32 offset, u32 *biu)
+{
+	ATTR_RECORD *a = (ATTR_RECORD *)((u8 *)m + offset);
+
+	a->type = AT_END;
+	a->length = 0;
+	*biu = offset + 8;
+	m->bytes_in_use = cpu_to_le32(*biu);
+}
+
+static BOOL ntfs_mft_nonres_header_bad(const ATTR_RECORD *a)
+{
+	u32 alen = le32_to_cpu(a->length);
+	u16 mpo = le16_to_cpu(a->mapping_pairs_offset);
+
+	if (!a->non_resident)
+		return FALSE;
+	return a->non_resident != 1 || (mpo & 7) || mpo >= alen ||
+		mpo < offsetof(ATTR_RECORD, non_resident_end) ||
+		(a->name_length && (u32)le16_to_cpu(a->name_offset) +
+		 a->name_length * sizeof(ntfschar) > mpo);
+}
+
+static BOOL ntfs_mft_attr_badly_linked(const ATTR_RECORD *a, s32 space)
+{
+	u32 alen = le32_to_cpu(a->length);
+
+	return !alen || alen > (u32)space || (alen & 7) ||
+		(!ntfs_is_valid_attr_type(a) &&
+		 alen < offsetof(ATTR_RECORD, resident_end)) ||
+		(a->non_resident &&
+		 alen < offsetof(ATTR_RECORD, non_resident_end));
+}
+
 static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 		MFT_RECORD *m, BOOL write_fixed)
 {
@@ -391,6 +438,19 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 		/* check all attributes inconsistency */
 		while ((space >= (s32)offsetof(ATTR_RECORD, resident_end)) &&
 				(a->type != AT_END)) {
+			if (NVolFsck(vol) && ntfs_mft_attr_badly_linked(a, space)) {
+				pctx.a = a;
+				fsck_err_found();
+				if (!ntfs_fix_problem(vol, PR_MFT_ATTR_BADLY_LINKED,
+							&pctx))
+					goto err_out;
+				pctx.a = NULL;
+				ntfs_mft_truncate_attrs(m, offset, &biu);
+				fixed = TRUE;
+				fsck_err_fixed();
+				break;
+			}
+
 			if (ntfs_is_valid_attr_type(a) == FALSE) {
 				u32 alen = le32_to_cpu(a->length);
 
@@ -408,14 +468,8 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 					fsck_err_found();
 					if (ntfs_fix_problem(vol, PR_ATTR_TYPE_UNKNOWN,
 								&pctx)) {
-						u32 tail = vol->mft_record_size -
-							offset - alen;
-
-						memmove(a, (u8 *)a + alen, tail);
-						memset((u8 *)a + tail, 0, alen);
-						if (biu >= offset + alen)
-							biu -= alen;
-						m->bytes_in_use = cpu_to_le32(biu);
+						ntfs_mft_drop_attr(vol, m, offset,
+								alen, &biu);
 						space -= alen;
 						fixed = TRUE;
 						fsck_err_fixed();
@@ -430,6 +484,22 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 				offset += alen;
 				space -= alen;
 				a = (ATTR_RECORD *)((char *)m + offset);
+				continue;
+			}
+
+			if (NVolFsck(vol) && ntfs_mft_nonres_header_bad(a)) {
+				u32 alen = le32_to_cpu(a->length);
+
+				pctx.a = a;
+				fsck_err_found();
+				if (!ntfs_fix_problem(vol, PR_ATTR_NONRES_HEADER_CORRUPTED,
+							&pctx))
+					goto err_out;
+				pctx.a = NULL;
+				ntfs_mft_drop_attr(vol, m, offset, alen, &biu);
+				space -= alen;
+				fixed = TRUE;
+				fsck_err_fixed();
 				continue;
 			}
 
@@ -469,6 +539,18 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 					"the attribute end marker\n",
 					(unsigned long long)MREF(mref));
 			goto err_out;
+		}
+
+		if (NVolFsck(vol) && a->type != AT_END &&
+				space >= 8) {
+			pctx.a = a;
+			fsck_err_found();
+			if (!ntfs_fix_problem(vol, PR_MFT_ATTR_BADLY_LINKED, &pctx))
+				goto err_out;
+			pctx.a = NULL;
+			ntfs_mft_truncate_attrs(m, offset, &biu);
+			fixed = TRUE;
+			fsck_err_fixed();
 		}
 
 		/*

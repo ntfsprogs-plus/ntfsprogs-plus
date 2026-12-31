@@ -400,6 +400,12 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_IDX_ENTRY_DUPLICATE,
 		"Inode(@In): $I30 index has two entries with the same key. Delete the second one",
 	},
+	{ PR_IDX_ALLOC_SIZE_NOT_BLOCKS,
+		"Inode(@In): $INDEX_ALLOCATION size is not a multiple of the index block size. Truncate it to whole blocks",
+	},
+	{ PR_IDX_ROOT_SLACK,
+		"Inode(@In): index root has unused space after its last entry. Shrink it",
+	},
 	{ 0, },
 };
 

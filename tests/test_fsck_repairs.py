@@ -388,6 +388,25 @@ class RepairTests(unittest.TestCase):
         self.assertNotIn(0x1100, [typ for _, typ, _ in repaired.attrs(record)])
         self.check_only(0)
 
+    def test_missing_directory_index_bitmap_is_recreated(self):
+        fixture, _ = self.add_file("kept.bin", b"kept")
+        record = fixture.record(5)
+        offset = fixture.attr(record, 0xb0, "$I30")
+        length = u32(record, offset + 4)
+        used = u32(record, 24)
+        record[offset:used - length] = record[offset + length:used]
+        record[used - length:used] = bytes(length)
+        struct.pack_into("<I", record, 24, used - length)
+        fixture.write_record(5, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        repaired = Image(self.image)
+        repaired.attr(repaired.record(5), 0xb0, "$I30")
+        result = command("ntfscat", self.image, "/kept.bin")
+        self.check_result(result, 0)
+        self.assertEqual(result.stdout, b"kept")
+        self.check_only(0)
+
     def test_primary_boot_jump_is_recovered_from_backup(self):
         fixture = Image(self.image)
         fixture.write(0, bytes(3))

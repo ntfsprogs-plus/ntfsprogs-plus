@@ -335,6 +335,15 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_ATTR_TYPE_UNKNOWN,
 		"Inode(@In:@At): attribute type is not defined in $AttrDef. Delete it",
 	},
+	{ PR_IDX_BITMAP_WITHOUT_IA,
+		"Inode(@In): $I30 $BITMAP exists without $INDEX_ALLOCATION. Remove it",
+	},
+	{ PR_IDX_BITMAP_MISSING,
+		"Inode(@In): $I30 $BITMAP is missing. Recreate it",
+	},
+	{ PR_IDX_IA_EMPTY,
+		"Inode(@In): $I30 $INDEX_ALLOCATION has no clusters. Remove it",
+	},
 	{ 0, },
 };
 

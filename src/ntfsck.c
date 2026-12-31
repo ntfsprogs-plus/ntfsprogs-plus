@@ -10807,20 +10807,26 @@ static BOOL ntfsck_attr_list_references_extent(ntfs_inode *base_ni,
 static void ntfsck_verify_extent_records(ntfs_volume *vol)
 {
 	MFT_RECORD *m;
+	u8 *chunk;
 	s64 nr_mft_records;
-	s64 mft_no;
+	s64 mft_no, chunk_start = -1, chunk_len = 0;
+	const s64 chunk_records = 64;
 
 	if (namespace_walk_failed)
 		return;
 
 	m = ntfs_malloc(vol->mft_record_size);
-	if (!m)
+	chunk = ntfs_malloc(chunk_records << vol->mft_record_size_bits);
+	if (!m || !chunk) {
+		free(m);
+		free(chunk);
 		return;
+	}
 
 	nr_mft_records = ntfsck_mft_reachable_records(vol);
 	for (mft_no = FILE_first_user; mft_no < nr_mft_records; mft_no++) {
 		ntfs_inode *base_ni = NULL;
-		MFT_RECORD hdr;
+		MFT_RECORD *hdr;
 		MFT_REF base_ref;
 		u64 base_no;
 		u16 base_seq;
@@ -10831,18 +10837,30 @@ static void ntfsck_verify_extent_records(ntfs_volume *vol)
 		problem_context_t pctx = {0, };
 
 		bitmap_used = check_mftrec_in_use(vol, mft_no, 0);
-		if (bitmap_used < 0 || ntfs_attr_pread(vol->mft_na,
+		if (bitmap_used < 0)
+			continue;
+		if (mft_no < chunk_start || mft_no >= chunk_start + chunk_len) {
+			chunk_start = mft_no;
+			chunk_len = ntfs_attr_pread(vol->mft_na,
 					mft_no << vol->mft_record_size_bits,
-					sizeof(hdr), &hdr) != sizeof(hdr) ||
-				!ntfs_is_file_record(hdr.magic) ||
-				!(hdr.flags & MFT_RECORD_IN_USE) ||
-				!hdr.base_mft_record)
+					chunk_records << vol->mft_record_size_bits,
+					chunk) >> vol->mft_record_size_bits;
+			if (chunk_len <= 0) {
+				chunk_len = 0;
+				continue;
+			}
+		}
+		hdr = (MFT_RECORD *)(chunk + ((mft_no - chunk_start) <<
+					vol->mft_record_size_bits));
+		if (!ntfs_is_file_record(hdr->magic) ||
+				!(hdr->flags & MFT_RECORD_IN_USE) ||
+				!hdr->base_mft_record)
 			continue;
 
-		base_ref = le64_to_cpu(hdr.base_mft_record);
+		base_ref = le64_to_cpu(hdr->base_mft_record);
 		base_no = MREF(base_ref);
 		base_seq = MSEQNO(base_ref);
-		extent_seq = le16_to_cpu(hdr.sequence_number);
+		extent_seq = le16_to_cpu(hdr->sequence_number);
 		base_used = base_no < (u64)nr_mft_records ?
 			check_mftrec_in_use(vol, base_no, 0) : 0;
 		if (base_no == (u64)mft_no || base_no >= (u64)nr_mft_records) {
@@ -10892,6 +10910,7 @@ static void ntfsck_verify_extent_records(ntfs_volume *vol)
 
 		pctx.inum = mft_no;
 		fsck_err_found();
+		chunk_len = 0;
 		if (ntfs_fix_problem(vol, PR_ORPHANED_EXTENT_RECORD, &pctx)) {
 			if (ntfsck_check_mft_record_unused(vol, mft_no))
 				continue;
@@ -10909,6 +10928,7 @@ static void ntfsck_verify_extent_records(ntfs_volume *vol)
 		}
 	}
 
+	free(chunk);
 	free(m);
 }
 

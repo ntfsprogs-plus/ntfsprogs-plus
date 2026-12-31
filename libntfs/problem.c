@@ -367,6 +367,12 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_DIR_HARD_LINK,
 		"Inode(@In): directory is linked from a second parent directory. Break that link",
 	},
+	{ PR_MFTMIRR_BOOT_LCN_MISMATCH,
+		"Boot sector $MFTMirr location differs from its data at cluster @Sd. Update the boot sector",
+	},
+	{ PR_MFTMIRR_DATA_NOT_CONTIGUOUS,
+		"$MFTMirr $DATA is missing, resident or not contiguous. Move the mirror to new clusters",
+	},
 	{ 0, },
 };
 

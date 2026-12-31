@@ -127,6 +127,8 @@ typedef enum {
 	PR_MFT_INSTANCE_DUPLICATE,
 	PR_USNJRNL_RECORD_CORRUPTED,
 	PR_DIR_HARD_LINK,
+	PR_MFTMIRR_BOOT_LCN_MISMATCH,
+	PR_MFTMIRR_DATA_NOT_CONTIGUOUS,
 } problem_code_t;
 
 typedef struct problem_context {

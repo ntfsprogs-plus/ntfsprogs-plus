@@ -182,6 +182,7 @@ typedef enum {
 	NV_FsAskRepair,		/* 1: Volume is for fsck */
 	NV_Fsck,		/* 1: Volume is on fsck */
 	NV_FsckSuppressFixupWarn,	/* 1: Summarize fsck fixup warnings */
+	NV_MftMirrBad,
 } ntfs_volume_state_bits;
 
 #define test_nvol_flag(nv, flag)	test_bit(NV_##flag, (nv)->state)
@@ -243,6 +244,10 @@ typedef enum {
 #define NVolFsck(nv)			test_nvol_flag(nv, Fsck)
 #define NVolSetFsck(nv)			set_nvol_flag(nv, Fsck)
 #define NVolClearFsck(nv)		clear_nvol_flag(nv, Fsck)
+
+#define NVolMftMirrBad(nv)		test_nvol_flag(nv, MftMirrBad)
+#define NVolSetMftMirrBad(nv)		set_nvol_flag(nv, MftMirrBad)
+#define NVolClearMftMirrBad(nv)		clear_nvol_flag(nv, MftMirrBad)
 
 #define NVolFsckSuppressFixupWarn(nv) \
 	test_nvol_flag(nv, FsckSuppressFixupWarn)

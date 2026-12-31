@@ -11306,12 +11306,8 @@ static int ntfsck_fn_drop(ntfs_inode *ni, FILE_NAME_ATTR *fn)
 	ctx = ntfs_attr_get_search_ctx(ni, NULL);
 	if (!ctx)
 		return STATUS_ERROR;
-	if (ntfsck_fn_attr_lookup(ctx, fn) && !ntfs_attr_record_rm(ctx)) {
-		ni->mrec->link_count =
-			cpu_to_le16(le16_to_cpu(ni->mrec->link_count) - 1);
-		ntfs_inode_mark_dirty(ni);
-		ret = STATUS_OK;
-	}
+	if (ntfsck_fn_attr_lookup(ctx, fn))
+		ret = ntfsck_remove_filename(ni, ctx);
 	ntfs_attr_put_search_ctx(ctx);
 	return ret;
 }

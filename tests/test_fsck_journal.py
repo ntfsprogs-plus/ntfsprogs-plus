@@ -1762,16 +1762,7 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(self.image.read_stream(runs, 0, size), b"\xff" * size)
 
     def clear_mft_bitmap_bit(self, number):
-        record = self.image.record(0)
-        offset = self.image.attr(record, 0xb0)
-        if record[offset + 8]:
-            runs = self.image.runs(record, offset)
-            value = self.image.read_stream(runs, number // 8, 1)[0]
-            self.image.write_stream(runs, number // 8, bytes([value & ~(1 << (number % 8))]))
-        else:
-            value = offset + fixtures.u16(record, offset + 20) + number // 8
-            record[value] &= ~(1 << (number % 8))
-            self.image.write_record(0, record)
+        fixtures.RepairTests.clear_mft_bitmap_bit(self, self.image, number)
 
     def test_garbage_attribute_list_is_rebuilt(self):
         payload = bytes(range(256)) * 16

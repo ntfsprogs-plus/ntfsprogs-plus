@@ -1458,9 +1458,15 @@ static u64 ntfs_hiberfile_scan(ntfs_volume *vol, const char *name)
 	nr = vol->mft_na->initialized_size >> vol->mft_record_size_bits;
 	for (rec = FILE_first_user; rec < nr && found == (u64)-1; rec++) {
 		ATTR_RECORD *a;
+		MFT_RECORD hdr;
 		u32 off;
 
 		if (ntfs_attr_pread(vol->mft_na, rec << vol->mft_record_size_bits,
+					sizeof(hdr), &hdr) != sizeof(hdr) ||
+				!ntfs_is_file_record(hdr.magic) ||
+				!(hdr.flags & MFT_RECORD_IN_USE) ||
+				hdr.base_mft_record ||
+				ntfs_attr_pread(vol->mft_na, rec << vol->mft_record_size_bits,
 					vol->mft_record_size, m) != vol->mft_record_size ||
 				ntfs_mst_post_read_fixup((NTFS_RECORD *)m,
 					vol->mft_record_size) ||

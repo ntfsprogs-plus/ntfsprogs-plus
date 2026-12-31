@@ -7284,6 +7284,131 @@ err:
 	return NULL;
 }
 
+struct ntfsck_quota_owner {
+	u32 owner_id;
+	int sid_len;
+	SID *sid;
+	BOOL gone;
+};
+
+static void ntfsck_free_quota_owners(struct ntfsck_quota_owner *list, int nr)
+{
+	int i;
+
+	for (i = 0; i < nr; i++)
+		free(list[i].sid);
+	free(list);
+}
+
+static int ntfsck_add_quota_owner(struct ntfsck_quota_owner **list, int *nr,
+		u32 owner_id, const SID *sid, int sid_len)
+{
+	struct ntfsck_quota_owner *tmp;
+
+	tmp = ntfs_realloc(*list, (*nr + 1) * sizeof(**list));
+	if (!tmp)
+		return -1;
+	*list = tmp;
+	tmp[*nr].owner_id = owner_id;
+	tmp[*nr].sid_len = sid_len;
+	tmp[*nr].gone = FALSE;
+	tmp[*nr].sid = ntfs_malloc(sid_len);
+	if (!tmp[*nr].sid)
+		return -1;
+	memcpy(tmp[*nr].sid, sid, sid_len);
+	(*nr)++;
+	return 0;
+}
+
+static const SID *ntfsck_entry_sid(INDEX_ENTRY *ie, const u8 *p, int len,
+		int *sid_len)
+{
+	const SID *sid = (const SID *)p;
+
+	if (len < 8 || p + len > (u8 *)ie + le16_to_cpu(ie->length))
+		return NULL;
+	*sid_len = 8 + 4 * sid->sub_authority_count;
+	if (*sid_len > len || !ntfs_valid_sid(sid))
+		return NULL;
+	return sid;
+}
+
+static int ntfsck_collect_quota(ntfs_inode *ni,
+		struct ntfsck_quota_owner **q, int *nr_q,
+		struct ntfsck_quota_owner **o, int *nr_o, BOOL *has_defaults)
+{
+	ntfs_index_context *ictx;
+	INDEX_ENTRY *ie;
+	u8 start[8];
+	int ret = -1;
+
+	memset(start, 0, sizeof(start));
+	*has_defaults = FALSE;
+	ictx = ntfs_index_ctx_get(ni, NTFS_INDEX_Q, 2);
+	if (!ictx)
+		return -1;
+	if (ntfs_index_lookup(start, sizeof(le32), ictx) && errno != ENOENT)
+		goto out;
+	ie = ictx->entry;
+	if (ie && (ie->ie_flags & INDEX_ENTRY_END))
+		ie = ntfs_index_next(ie, ictx);
+	for (; ie; ie = ntfs_index_next(ie, ictx)) {
+		u16 off = le16_to_cpu(ie->data_offset);
+		u16 len = le16_to_cpu(ie->data_length);
+		u32 id;
+		const SID *sid;
+		int sid_len;
+
+		if (le16_to_cpu(ie->key_length) != sizeof(le32))
+			continue;
+		id = le32_to_cpu(ie->key.owner_id);
+		if (ie->key.owner_id == QUOTA_DEFAULTS_ID)
+			*has_defaults = TRUE;
+		if (id < le32_to_cpu(QUOTA_FIRST_USER_ID) ||
+				len <= offsetof(QUOTA_CONTROL_ENTRY, sid))
+			continue;
+		sid = ntfsck_entry_sid(ie, (u8 *)ie + off +
+				offsetof(QUOTA_CONTROL_ENTRY, sid),
+				len - offsetof(QUOTA_CONTROL_ENTRY, sid),
+				&sid_len);
+		if (sid && ntfsck_add_quota_owner(q, nr_q, id, sid, sid_len))
+			goto out;
+		if (sid && (((QUOTA_CONTROL_ENTRY *)((u8 *)ie + off))->flags &
+					QUOTA_FLAG_ID_DELETED))
+			(*q)[*nr_q - 1].gone = TRUE;
+	}
+	ntfs_index_ctx_put(ictx);
+
+	ictx = ntfs_index_ctx_get(ni, NTFS_INDEX_O, 2);
+	if (!ictx)
+		return -1;
+	if (ntfs_index_lookup(start, sizeof(start), ictx) && errno != ENOENT)
+		goto out;
+	ie = ictx->entry;
+	if (ie && (ie->ie_flags & INDEX_ENTRY_END))
+		ie = ntfs_index_next(ie, ictx);
+	for (; ie; ie = ntfs_index_next(ie, ictx)) {
+		u16 key_len = le16_to_cpu(ie->key_length);
+		u16 off = le16_to_cpu(ie->data_offset);
+		const SID *sid;
+		int sid_len;
+
+		sid = ntfsck_entry_sid(ie, (u8 *)&ie->key, key_len, &sid_len);
+		if (!sid || sid_len != key_len ||
+				le16_to_cpu(ie->data_length) < sizeof(le32) ||
+				off + sizeof(le32) > le16_to_cpu(ie->length))
+			continue;
+		if (ntfsck_add_quota_owner(o, nr_o,
+				le32_to_cpup((le32 *)((u8 *)ie + off)),
+				sid, sid_len))
+			goto out;
+	}
+	ret = 0;
+out:
+	ntfs_index_ctx_put(ictx);
+	return ret;
+}
+
 static int ntfsck_insert_quota_defaults(ntfs_inode *ni, QUOTA_FLAGS flags)
 {
 	ntfs_index_context *ictx;
@@ -7314,10 +7439,204 @@ static int ntfsck_insert_quota_defaults(ntfs_inode *ni, QUOTA_FLAGS flags)
 	return ret;
 }
 
+static int ntfsck_insert_quota_owner(ntfs_inode *ni,
+		const struct ntfsck_quota_owner *q)
+{
+	ntfs_index_context *ictx;
+	INDEX_ENTRY *ie;
+	u16 off = sizeof(INDEX_ENTRY_HEADER) + q->sid_len;
+	u16 len = (off + sizeof(QUOTA_O_INDEX_DATA) + 7) & ~7;
+	QUOTA_O_INDEX_DATA *data;
+	int ret;
+
+	ie = ntfs_calloc(len);
+	if (!ie)
+		return -1;
+	ie->data_offset = cpu_to_le16(off);
+	ie->data_length = cpu_to_le16(sizeof(le32));
+	ie->length = cpu_to_le16(len);
+	ie->key_length = cpu_to_le16(q->sid_len);
+	memcpy(&ie->key, q->sid, q->sid_len);
+	data = (QUOTA_O_INDEX_DATA *)((u8 *)ie + off);
+	data->owner_id = cpu_to_le32(q->owner_id);
+	data->unknown = const_cpu_to_le32(32);
+	ret = -1;
+	ictx = ntfs_index_ctx_get(ni, NTFS_INDEX_O, 2);
+	if (ictx) {
+		ret = ntfs_ie_add(ictx, ie);
+		ntfs_index_ctx_put(ictx);
+	}
+	free(ie);
+	return ret;
+}
+
+static int ntfsck_remove_quota_owner(ntfs_inode *ni,
+		const struct ntfsck_quota_owner *o)
+{
+	ntfs_index_context *ictx;
+	int ret = -1;
+
+	ictx = ntfs_index_ctx_get(ni, NTFS_INDEX_O, 2);
+	if (!ictx)
+		return -1;
+	if (!ntfs_index_lookup(o->sid, o->sid_len, ictx))
+		ret = ntfs_index_rm(ictx);
+	ntfs_index_ctx_put(ictx);
+	return ret;
+}
+
+static int ntfsck_set_quota_out_of_date(ntfs_inode *ni)
+{
+	ntfs_index_context *ictx;
+	QUOTA_CONTROL_ENTRY *qce;
+	le32 id = QUOTA_DEFAULTS_ID;
+	int ret = -1;
+
+	ictx = ntfs_index_ctx_get(ni, NTFS_INDEX_Q, 2);
+	if (!ictx)
+		return -1;
+	if (!ntfs_index_lookup(&id, sizeof(id), ictx) &&
+			le16_to_cpu(ictx->entry->data_length) >=
+			offsetof(QUOTA_CONTROL_ENTRY, bytes_used)) {
+		qce = (QUOTA_CONTROL_ENTRY *)((u8 *)ictx->entry +
+				le16_to_cpu(ictx->entry->data_offset));
+		if (!(qce->flags & QUOTA_FLAG_OUT_OF_DATE)) {
+			qce->flags |= QUOTA_FLAG_OUT_OF_DATE;
+			ntfs_index_entry_mark_dirty(ictx);
+		}
+		ret = 0;
+	}
+	ntfs_index_ctx_put(ictx);
+	return ret;
+}
+
+static BOOL ntfsck_quota_sid_equal(const struct ntfsck_quota_owner *a,
+		const struct ntfsck_quota_owner *b)
+{
+	return a->sid_len == b->sid_len && !memcmp(a->sid, b->sid, a->sid_len);
+}
+
+static void ntfsck_check_quota(ntfs_inode *ni, BOOL changed)
+{
+	ntfs_volume *vol = ni->vol;
+	struct ntfsck_quota_owner *q = NULL, *o = NULL;
+	int nr_q = 0, nr_o = 0, i, j;
+	ntfs_attr_search_ctx *ctx;
+	ntfschar *unknown[8];
+	u8 unknown_len[8];
+	int nr_unknown = 0;
+	BOOL has_defaults;
+	problem_context_t pctx = {0, };
+
+	pctx.ni = ni;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	while (ctx && nr_unknown < 8 && !ntfs_attr_lookup(AT_INDEX_ROOT, NULL,
+				0, CASE_SENSITIVE, 0, NULL, 0, ctx)) {
+		ATTR_RECORD *a = ctx->attr;
+		ntfschar *name = (ntfschar *)((u8 *)a +
+				le16_to_cpu(a->name_offset));
+
+		if (a->name_length == 2 &&
+				(!memcmp(name, NTFS_INDEX_Q, 4) ||
+				 !memcmp(name, NTFS_INDEX_O, 4)))
+			continue;
+		unknown[nr_unknown] = ntfs_malloc(a->name_length *
+				sizeof(ntfschar));
+		if (!unknown[nr_unknown])
+			break;
+		memcpy(unknown[nr_unknown], name,
+				a->name_length * sizeof(ntfschar));
+		unknown_len[nr_unknown++] = a->name_length;
+	}
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	for (i = 0; i < nr_unknown; i++) {
+		static const ATTR_TYPES types[] = { AT_INDEX_ROOT,
+			AT_INDEX_ALLOCATION, AT_BITMAP };
+		char *name = NULL;
+		BOOL removed = TRUE;
+
+		if (ntfs_ucstombs(unknown[i], unknown_len[i], &name, 0) < 0)
+			name = NULL;
+		pctx.filename = name ? name : "?";
+		fsck_err_found();
+		if (ntfs_fix_problem(vol, PR_QUOTA_UNKNOWN_INDEX, &pctx)) {
+			for (j = 0; j < 3; j++) {
+				ntfs_attr *na = ntfs_attr_open(ni, types[j],
+						unknown[i], unknown_len[i]);
+
+				if (!na)
+					continue;
+				if (ntfs_attr_rm(na))
+					removed = FALSE;
+				ntfs_attr_close(na);
+			}
+			if (removed) {
+				changed = TRUE;
+				fsck_err_fixed();
+			}
+		}
+		free(name);
+		free(unknown[i]);
+	}
+	pctx.filename = NULL;
+
+	if (ntfsck_collect_quota(ni, &q, &nr_q, &o, &nr_o, &has_defaults))
+		goto out;
+
+	if (!has_defaults) {
+		fsck_err_found();
+		if (ntfs_fix_problem(vol, PR_QUOTA_DEFAULTS_MISSING, &pctx) &&
+				!ntfsck_insert_quota_defaults(ni, 0)) {
+			changed = TRUE;
+			fsck_err_fixed();
+		}
+	}
+
+	for (i = 0; i < nr_o; i++) {
+		for (j = 0; j < nr_q; j++)
+			if (q[j].owner_id == o[i].owner_id)
+				break;
+		if (j < nr_q && ntfsck_quota_sid_equal(&q[j], &o[i]))
+			continue;
+		fsck_err_found();
+		if (ntfs_fix_problem(vol, PR_QUOTA_OWNER_STALE, &pctx) &&
+				!ntfsck_remove_quota_owner(ni, &o[i])) {
+			o[i].gone = TRUE;
+			changed = TRUE;
+			fsck_err_fixed();
+		}
+	}
+
+	for (i = 0; i < nr_q; i++) {
+		if (q[i].gone)
+			continue;
+		for (j = 0; j < nr_o; j++)
+			if (!o[j].gone && ntfsck_quota_sid_equal(&q[i], &o[j]))
+				break;
+		if (j < nr_o)
+			continue;
+		fsck_err_found();
+		if (ntfs_fix_problem(vol, PR_QUOTA_OWNER_MISSING, &pctx) &&
+				!ntfsck_insert_quota_owner(ni, &q[i])) {
+			changed = TRUE;
+			fsck_err_fixed();
+		}
+	}
+out:
+	if (changed && ntfsck_set_quota_out_of_date(ni)) {
+		ntfs_log_error("Unable to set the quota out of date flag.\n");
+		fsck_err_found();
+	}
+	ntfsck_free_quota_owners(q, nr_q);
+	ntfsck_free_quota_owners(o, nr_o);
+}
+
 static void ntfsck_check_extend_files(ntfs_volume *vol)
 {
 	struct ntfsck_extend_entry *entries = NULL;
-	ntfs_inode *ext_ni;
+	ntfs_inode *ext_ni, *quota_ni = NULL;
+	BOOL quota_created = FALSE;
 	int nr, i, f;
 	problem_context_t pctx = {0, };
 
@@ -7379,7 +7698,10 @@ static void ntfsck_check_extend_files(ntfs_volume *vol)
 			if (!ni)
 				continue;
 			ntfsck_check_extend_file_flags(ni, file);
-			ntfsck_close_inode_in_dir(ni, ext_ni);
+			if (f == NTFSCK_EXTEND_QUOTA)
+				quota_ni = ni;
+			else
+				ntfsck_close_inode_in_dir(ni, ext_ni);
 			continue;
 		}
 		if (!file->create)
@@ -7393,14 +7715,22 @@ static void ntfsck_check_extend_files(ntfs_volume *vol)
 
 			if (ni) {
 				fsck_err_fixed();
-				if (f == NTFSCK_EXTEND_QUOTA)
+				if (f == NTFSCK_EXTEND_QUOTA) {
 					ntfsck_insert_quota_defaults(ni,
 							QUOTA_FLAG_OUT_OF_DATE);
-				ntfsck_close_inode(ni);
+					quota_ni = ni;
+					quota_created = TRUE;
+				} else {
+					ntfsck_close_inode(ni);
+				}
 			}
 		}
 	}
 
+	if (quota_ni) {
+		ntfsck_check_quota(quota_ni, quota_created);
+		ntfsck_close_inode_in_dir(quota_ni, ext_ni);
+	}
 out:
 	for (i = 0; i < nr; i++)
 		free(entries[i].key);

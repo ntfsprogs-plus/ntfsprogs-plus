@@ -2306,6 +2306,22 @@ class JournalTests(unittest.TestCase):
         self.result(0, "-n")
         self.assertEqual(self.extend_names(), ["$ObjId", "$Quota", "$Reparse"])
 
+    def test_quota_indexes_are_repaired(self):
+        admins = "01020000000000052000000020020000"
+        cases = (("--viewdel", "$Q", "01000000", "no default quota record"),
+                 ("--viewdel", "$Q", "00010000", "$O entry does not match"),
+                 ("--viewdel", "$O", admins, "$Q entry has no $O entry"),
+                 ("--addindex", "$X", None, "index $X is not a known quota index"))
+        for operation, index, key, message in cases:
+            with self.subTest(index=index, key=key):
+                self.setUp()
+                args = (index,) if key is None else (index, key)
+                self.fixture_operation(operation, self.path, 24, *args)
+                self.assertIn(message, self.result(4, "-n"))
+                self.result(1)
+                self.result(0, "-n")
+                self.assertEqual(self.quota_defaults_flags(24) & 0x200, 0x200)
+
     def filename_parents(self, number):
         record = self.image.record(number)
         parents = []

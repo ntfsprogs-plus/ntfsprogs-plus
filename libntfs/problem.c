@@ -453,6 +453,18 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_EXTEND_FILE_FLAGS,
 		"Inode(@In): $Extend/@IN has wrong record flags or file attributes. Fix them",
 	},
+	{ PR_QUOTA_UNKNOWN_INDEX,
+		"Inode(@In): index @IN is not a known quota index. Remove it",
+	},
+	{ PR_QUOTA_DEFAULTS_MISSING,
+		"Inode(@In): $Quota:$Q has no default quota record. Insert it",
+	},
+	{ PR_QUOTA_OWNER_STALE,
+		"Inode(@In): $Quota:$O entry does not match a $Q entry. Delete it",
+	},
+	{ PR_QUOTA_OWNER_MISSING,
+		"Inode(@In): $Quota:$Q entry has no $O entry. Insert it",
+	},
 	{ 0, },
 };
 

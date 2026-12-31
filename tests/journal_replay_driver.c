@@ -367,6 +367,78 @@ static int fixture_reparse(char **argv)
 	return ret ? 1 : 0;
 }
 
+static int fixture_viewdel(char **argv)
+{
+	ntfs_volume *vol = ntfs_mount(argv[2], 0);
+	ntfs_index_context *ictx = NULL;
+	ntfs_inode *ni;
+	ntfschar *name = NULL;
+	unsigned char key[64];
+	int name_len, key_len, ret = -1;
+
+	if (!vol)
+		return 2;
+	key_len = strlen(argv[5]) / 2;
+	if (key_len > (int)sizeof(key))
+		key_len = 0;
+	for (int i = 0; i < key_len; i++)
+		sscanf(argv[5] + 2 * i, "%2hhx", &key[i]);
+	name_len = ntfs_mbstoucs(argv[4], &name);
+	ni = ntfs_inode_open(vol, strtoull(argv[3], NULL, 10));
+	if (ni && name_len > 0 && key_len)
+		ictx = ntfs_index_ctx_get(ni, name, name_len);
+	if (ictx) {
+		if (!ntfs_index_lookup(key, key_len, ictx))
+			ret = ntfs_index_rm(ictx);
+		ntfs_index_ctx_put(ictx);
+	}
+	free(name);
+	if (ntfs_inode_close(ni))
+		ret = -1;
+	errno = 0;
+	if (ntfs_umount(vol, FALSE))
+		ret = -1;
+	return ret ? 1 : 0;
+}
+
+static int fixture_addindex(char **argv)
+{
+	ntfs_volume *vol = ntfs_mount(argv[2], 0);
+	struct {
+		INDEX_ROOT ir;
+		INDEX_ENTRY_HEADER end;
+	} __attribute__((__packed__)) root;
+	ntfs_inode *ni;
+	ntfschar *name = NULL;
+	int name_len, ret = -1;
+
+	if (!vol)
+		return 2;
+	memset(&root, 0, sizeof(root));
+	root.ir.collation_rule = COLLATION_NTOFS_ULONG;
+	root.ir.index_block_size = cpu_to_le32(vol->indx_record_size);
+	root.ir.clusters_per_index_block = vol->indx_record_size >>
+		vol->cluster_size_bits;
+	root.ir.index.entries_offset = const_cpu_to_le32(sizeof(INDEX_HEADER));
+	root.ir.index.index_length = cpu_to_le32(sizeof(INDEX_HEADER) +
+			sizeof(INDEX_ENTRY_HEADER));
+	root.ir.index.allocated_size = root.ir.index.index_length;
+	root.end.length = const_cpu_to_le16(sizeof(INDEX_ENTRY_HEADER));
+	root.end.flags = INDEX_ENTRY_END;
+	name_len = ntfs_mbstoucs(argv[4], &name);
+	ni = ntfs_inode_open(vol, strtoull(argv[3], NULL, 10));
+	if (ni && name_len > 0)
+		ret = ntfs_attr_add(ni, AT_INDEX_ROOT, name, name_len,
+				(u8 *)&root, sizeof(root));
+	free(name);
+	if (ntfs_inode_close(ni))
+		ret = -1;
+	errno = 0;
+	if (ntfs_umount(vol, FALSE))
+		ret = -1;
+	return ret ? 1 : 0;
+}
+
 static int fixture_usnjrnl(char **argv)
 {
 	ntfs_volume *vol = ntfs_mount(argv[2], 0);
@@ -461,6 +533,10 @@ int main(int argc, char **argv)
 		return fixture_objid(argv);
 	if (argc == 5 && !strcmp(argv[1], "--unlink"))
 		return fixture_unlink(argv);
+	if (argc == 5 && !strcmp(argv[1], "--addindex"))
+		return fixture_addindex(argv);
+	if (argc == 6 && !strcmp(argv[1], "--viewdel"))
+		return fixture_viewdel(argv);
 	if (argc == 4 && !strcmp(argv[1], "--reparse"))
 		return fixture_reparse(argv);
 	if (argc == 3 && !strcmp(argv[1], "--usnjrnl"))

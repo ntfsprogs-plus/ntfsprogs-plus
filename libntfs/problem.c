@@ -382,6 +382,15 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_VOLUME_VERSION_INVALID,
 		"$Volume has an invalid NTFS version. Set it to 3.1",
 	},
+	{ PR_UPCASE_DATA_MISSING,
+		"$UpCase has no data attribute. Rebuild the default table",
+	},
+	{ PR_UPCASE_UNREADABLE,
+		"$UpCase table cannot be read. Rebuild the default table",
+	},
+	{ PR_UPCASE_CONTENT_CORRUPTED,
+		"$UpCase table content is not a valid upcase table. Rebuild the default table",
+	},
 	{ 0, },
 };
 

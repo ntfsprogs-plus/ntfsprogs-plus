@@ -122,6 +122,12 @@ class Image:
         self.write(self.mirror_offset + number * self.record_size,
                    self.protect(record))
 
+    def stream(self, number):
+        record = self.record(number)
+        offset = self.attr(record)
+        return self.read_stream(self.runs(record, offset), 0,
+                                u64(record, offset + 48))
+
     @staticmethod
     def attrs(record):
         offset, used = u16(record, 20), u32(record, 24)
@@ -1088,6 +1094,55 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(self.volume_info(repaired.record(3)), (3, 1))
         self.assertEqual(self.volume_info(repaired.mirror_record(3)), (3, 1))
         self.check_only(0)
+
+    def upcase_table(self):
+        return Image(self.pristine).stream(10)
+
+    def write_upcase(self, table):
+        fixture = Image(self.image)
+        record = fixture.record(10)
+        runs = fixture.runs(record, fixture.attr(record))
+        fixture.write_stream(runs, 0, table)
+
+    def test_missing_upcase_data_is_rebuilt(self):
+        fixture = Image(self.image)
+        record = fixture.record(10)
+        self.drop_attr(record, fixture.attr(record))
+        fixture.write_record(10, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual(Image(self.image).stream(10), self.upcase_table())
+        self.check_only(0)
+
+    def test_unreadable_upcase_is_rebuilt(self):
+        fixture = Image(self.image)
+        record = fixture.record(10)
+        offset = fixture.attr(record)
+        pairs = offset + u16(record, offset + 32)
+        record[pairs] = 0x0f
+        fixture.write_record(10, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual(Image(self.image).stream(10), self.upcase_table())
+        self.check_only(0)
+
+    def test_bad_upcase_content_is_rewritten(self):
+        table = bytearray(self.upcase_table())
+        self.assertEqual(u16(table, 0x101 * 2), 0x100)
+        struct.pack_into("<H", table, 0x100 * 2, 0x101)
+        self.write_upcase(table)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual(Image(self.image).stream(10), self.upcase_table())
+        self.check_only(0)
+
+    def test_plausible_upcase_variant_is_kept(self):
+        table = bytearray(self.upcase_table())
+        struct.pack_into("<H", table, 0x101 * 2, 0x101)
+        self.write_upcase(table)
+        self.check_only(0)
+        self.check_result(command("ntfsck", "-a", self.image), 0)
+        self.assertEqual(Image(self.image).stream(10), bytes(table))
 
     def test_undocumented_si_flag_is_repaired(self):
         # 0x200000 is not a documented attribute and lies between documented

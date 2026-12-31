@@ -10,6 +10,7 @@
  *
  */
 
+#define _GNU_SOURCE
 #include "config.h"
 
 #ifdef HAVE_STDIO_H
@@ -14165,21 +14166,42 @@ static int ntfsck_scan_bad_note(LCN lcn)
 	return STATUS_OK;
 }
 
+static int ntfsck_scan_bad_open(ntfs_volume *vol, size_t *align)
+{
+	int sector = ntfs_device_sector_size_get(vol->dev);
+
+	*align = 4096;
+#ifdef O_DIRECT
+	if (sector > 0 && !(vol->cluster_size % sector)) {
+		int fd = open(vol->dev->d_name, O_RDONLY | O_DIRECT);
+
+		if (fd >= 0) {
+			if ((size_t)sector > *align)
+				*align = sector;
+			return fd;
+		}
+	}
+#endif
+	return open(vol->dev->d_name, O_RDONLY);
+}
+
 static int ntfsck_scan_bad_read(ntfs_volume *vol)
 {
 	s64 csize = vol->cluster_size, lcn, i, n, dev_size;
 	s64 step = max((s64)1, (s64)(NTFSCK_SCAN_CHUNK >> vol->cluster_size_bits));
 	int fd, ret = STATUS_ERROR;
-	u8 *buf;
+	size_t align;
+	void *buf;
 
-	buf = ntfs_malloc(step * csize);
-	if (!buf)
-		return STATUS_ERROR;
-	fd = open(vol->dev->d_name, O_RDONLY);
+	fd = ntfsck_scan_bad_open(vol, &align);
 	if (fd < 0) {
 		ntfs_log_perror("Failed to open %s for the surface scan",
 				vol->dev->d_name);
-		free(buf);
+		return STATUS_ERROR;
+	}
+	if (posix_memalign(&buf, align, step * csize)) {
+		ntfs_log_error("Failed to allocate the surface scan buffer.\n");
+		close(fd);
 		return STATUS_ERROR;
 	}
 	dev_size = lseek(fd, 0, SEEK_END);

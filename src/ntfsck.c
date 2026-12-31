@@ -8094,7 +8094,7 @@ static int ntfsck_check_entries_order(struct ntfsck_order_walk *ow,
 				(u8 *)ie + le16_to_cpu(ie->length))
 			return STATUS_ERROR;
 
-		if (ow->prev_key_len && key_len) {
+		if (ow->collate && ow->prev_key_len && key_len) {
 			int cmp = ow->collate(vol, ow->prev_key,
 					ow->prev_key_len, &ie->key, key_len);
 
@@ -8164,6 +8164,22 @@ static int ntfsck_check_subtree_order(struct ntfsck_order_walk *ow, VCN vcn)
 out:
 	free(ib);
 	return ret;
+}
+
+static void ntfsck_fix_view_index_bitmap(ntfs_inode *ni, ntfs_attr *bmp_na,
+		u8 *used, s64 len)
+{
+	problem_context_t pctx = {0, };
+
+	ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, ni->mrec, NULL, NULL);
+	fsck_err_found();
+	if (!ntfs_fix_problem(ni->vol, PR_VIEW_IDX_BITMAP_MISMATCH, &pctx))
+		return;
+	if (ntfs_attr_pwrite(bmp_na, 0, len, used) == len)
+		fsck_err_fixed();
+	else
+		ntfs_log_perror("Failed to write $BITMAP of inode(%"PRIu64")",
+				ni->mft_no);
 }
 
 static void ntfsck_queue_duplicate_entries(ntfs_inode *ni,
@@ -8641,7 +8657,7 @@ bad_root_subnode:
 	 * up as an inversion.
 	 */
 check_order:
-	if (collate) {
+	{
 		struct ntfsck_order_walk ow = {
 			.ictx = ictx,
 			.collate = collate,
@@ -8655,9 +8671,14 @@ check_order:
 		ow.visited = ntfs_calloc(bmp_len ? bmp_len : 1);
 		/* Large enough for any key: key_length is 16 bits. */
 		ow.prev_key = ntfs_malloc(1 << 16);
-		if (ow.visited && ow.prev_key)
+		if (ow.visited && ow.prev_key) {
 			order_ret = ntfsck_check_entries_order(&ow, ir_buf,
 					ir_buf + ir_entries_len);
+			if (!order_ret && !is_i30 && bmp_na &&
+					memcmp(ow.visited, bmp_buf, bmp_len))
+				ntfsck_fix_view_index_bitmap(ni, bmp_na,
+						ow.visited, bmp_len);
+		}
 		free(ow.visited);
 		free(ow.prev_key);
 		ntfsck_queue_duplicate_entries(ni, &ow.dups, !order_ret);

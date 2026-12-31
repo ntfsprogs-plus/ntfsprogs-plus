@@ -406,6 +406,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_IDX_ROOT_SLACK,
 		"Inode(@In): index root has unused space after its last entry. Shrink it",
 	},
+	{ PR_VIEW_IDX_BITMAP_MISMATCH,
+		"Inode(@In): view index $BITMAP does not match the index blocks in use. Rewrite it",
+	},
 	{ 0, },
 };
 

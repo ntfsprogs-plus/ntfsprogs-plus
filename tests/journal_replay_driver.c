@@ -152,7 +152,10 @@ static int fixture_files(char **argv)
 		ni = ntfs_create(dir, const_cpu_to_le32(0), name, length, S_IFREG);
 		free(name);
 		name = NULL;
-		if (!ni || ntfs_inode_close(ni))
+		if (!ni)
+			goto out;
+		printf("%"PRIu64"\n", ni->mft_no);
+		if (ntfs_inode_close(ni))
 			goto out;
 	}
 	ret = 0;

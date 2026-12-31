@@ -14,7 +14,8 @@ ntfsck -n and verify a whole-image SHA-256 before and after, even on failure.
 An unsupported baseline must accept ALL malformed fixtures with exit status 0;
 the default requires exit status 4 and the exact new layout diagnostic.
 The default also checks ntfsck -a repair safety: an invalid primary descriptor
-(layout, revision, hash, or SID/ACL header) must not overwrite a valid backup. Each
+(layout, revision, hash, or SID/ACL header) must not overwrite a valid backup,
+and is restored from that backup instead. Each
 repair case starts from a separate pristine-image copy; these cases are skipped
 in --expect-unsupported mode, which only demonstrates the layout-check gap.
 A positive repair control checks that a valid primary still repairs its backup.
@@ -472,17 +473,18 @@ def check_repair_safety(fixture, pristine, checker, timeout, kind, changes=None)
     backup_before = fixture.sds_read(SDS_BACKUP, entry_size)
     require(primary_before != backup_before, "repair fixture copies must differ")
     code, output = run([checker, "-a", fixture.path], timeout)
-    name = "repair-preserves-backup-invalid-" + kind
+    name = "repair-restores-primary-from-backup-" + kind
     require(fixture.sds_read(SDS_BACKUP, entry_size) == backup_before,
             name + ": invalid primary overwrote valid backup\n" + output)
-    require(fixture.sds_read(0, entry_size) == primary_before,
-            name + ": checker unexpectedly rewrote invalid primary\n" + output)
-    require(code == 4, name + ": expected uncorrected-error exit 4, got {}\n{}".format(code, output))
+    require(fixture.sds_read(0, entry_size) == backup_before,
+            name + ": invalid primary was not restored from the backup\n" + output)
+    require(code == 1, name + ": expected corrected exit 1, got {}\n{}".format(code, output))
     require(any(line.endswith(expected) for line in output.splitlines()),
             name + ": missing primary diagnostic\n" + output)
-    require(any(line.endswith("$Secure $SDS: backup copy differs at offset 0")
-                for line in output.splitlines()),
-            name + ": mirror mismatch must still be reported\n" + output)
+    before = sha256(fixture.path)
+    code, output = run([checker, "-n", fixture.path], timeout)
+    require(code == 0, name + ": restored image does not recheck clean\n" + output)
+    require(sha256(fixture.path) == before, name + ": recheck changed restored image")
     print("PASS " + name, flush=True)
 
 

@@ -1737,6 +1737,41 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(actual, size)
         self.assertEqual(self.image.read_stream(runs, 0, size), b"\xff" * size)
 
+    def clear_mft_bitmap_bit(self, number):
+        record = self.image.record(0)
+        offset = self.image.attr(record, 0xb0)
+        if record[offset + 8]:
+            runs = self.image.runs(record, offset)
+            value = self.image.read_stream(runs, number // 8, 1)[0]
+            self.image.write_stream(runs, number // 8, bytes([value & ~(1 << (number % 8))]))
+        else:
+            value = offset + fixtures.u16(record, offset + 20) + number // 8
+            record[value] &= ~(1 << (number % 8))
+            self.image.write_record(0, record)
+
+    def test_extent_of_deleted_base_is_released(self):
+        for extent_bitmap in ("set", "clear"):
+            with self.subTest(extent_bitmap=extent_bitmap):
+                self.setUp()
+                source = self.directory / "gone.bin"
+                source.write_bytes(bytes(range(256)) * 16)
+                run = fixtures.command("ntfscp", self.path, source, "/gone.bin")
+                self.assertEqual(run.returncode, 0, run.stderr.decode())
+                self.image = fixtures.Image(self.path)
+                base = self.image.find("gone.bin")
+                extent = int(self.fixture_operation("--extent", self.path, base, "0x80"))
+                record = self.image.record(base)
+                struct.pack_into("<H", record, 22, fixtures.u16(record, 22) & ~1)
+                self.image.write_record(base, record)
+                self.clear_mft_bitmap_bit(base)
+                if extent_bitmap == "clear":
+                    self.clear_mft_bitmap_bit(extent)
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                self.image = fixtures.Image(self.path)
+                self.assertFalse(fixtures.u16(self.image.record(extent), 22) & 1)
+
     def test_attribute_list_extent_reference_is_repaired(self):
         payload = bytes(range(256)) * 16
         for damage in ("stale", "foreign"):
@@ -1966,7 +2001,7 @@ class JournalTests(unittest.TestCase):
         struct.pack_into("<H", dead, 22, fixtures.u16(dead, 22) & ~1)
         struct.pack_into("<H", dead, 16, fixtures.u16(dead, 16) + 1)
         self.image.write_record(target, dead)
-        fixtures.RepairTests.clear_mft_bitmap_bit(self, self.image, target)
+        self.clear_mft_bitmap_bit(target)
         self.result(4, "-n")
         self.result(1)
         self.result(0, "-n")

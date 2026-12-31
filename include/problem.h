@@ -173,6 +173,7 @@ typedef enum {
 	PR_MFT_BITMAP_BIT_CLEAR,
 	PR_LOGFILE_V2_RESET,
 	PR_MFT_BITMAP_PADDING,
+	PR_LOGFILE_TOO_SMALL,
 } problem_code_t;
 
 typedef struct problem_context {

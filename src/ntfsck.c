@@ -13394,24 +13394,6 @@ out:
 	free(mft);
 }
 
-static s64 ntfsck_default_logfile_size(ntfs_volume *vol)
-{
-	s64 volume_size = vol->nr_clusters << vol->cluster_size_bits;
-	s64 size;
-
-	if (volume_size < 2048LL * 1024)
-		size = 256LL * 1024;
-	else if (volume_size < 4000000LL)
-		size = 512LL * 1024;
-	else if (volume_size <= 200LL * 1024 * 1024)
-		size = 2048LL * 1024;
-	else if (volume_size >= 12LL << 30)
-		size = 64LL << 20;
-	else
-		size = volume_size / 200;
-	return size;
-}
-
 static void ntfsck_check_logfile(ntfs_volume *vol)
 {
 	problem_context_t pctx = {0, };
@@ -13419,16 +13401,22 @@ static void ntfsck_check_logfile(ntfs_volume *vol)
 	ntfs_attr *na;
 	runlist *rl;
 	s64 size;
+	BOOL small;
 
 	ni = ntfsck_open_inode(vol, FILE_LogFile);
 	if (!ni)
 		return;
 	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-	if (na ? NAttrNonResident(na) && !NInoAttrList(ni) : errno != ENOENT)
+	size = ntfs_logfile_default_size(vol->nr_clusters <<
+			vol->cluster_size_bits);
+	small = na && NAttrNonResident(na) && !NInoAttrList(ni) &&
+		na->data_size < 2048LL * 1024 && na->data_size < size;
+	if (na ? NAttrNonResident(na) && !NInoAttrList(ni) && !small :
+			errno != ENOENT)
 		goto out;
 
-	size = ntfsck_default_logfile_size(vol);
-	if (na && NAttrNonResident(na) && na->data_size >= 256 << 10 &&
+	if (!small && na && NAttrNonResident(na) &&
+			na->data_size >= 256 << 10 &&
 			(u64)na->data_size <= MaxLogFileSize)
 		size = na->data_size;
 	size = (size + vol->cluster_size - 1) & ~(s64)(vol->cluster_size - 1);
@@ -13437,7 +13425,8 @@ static void ntfsck_check_logfile(ntfs_volume *vol)
 
 	ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, ni->mrec, NULL, NULL);
 	fsck_err_found();
-	if (!ntfs_fix_problem(vol, PR_LOGFILE_DATA_INVALID, &pctx))
+	if (!ntfs_fix_problem(vol, small ? PR_LOGFILE_TOO_SMALL :
+				PR_LOGFILE_DATA_INVALID, &pctx))
 		goto out;
 	rl = ntfs_cluster_alloc(vol, 0, size >> vol->cluster_size_bits, -1,
 			DATA_ZONE);

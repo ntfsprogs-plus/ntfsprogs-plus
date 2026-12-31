@@ -1813,6 +1813,26 @@ class RepairTests(unittest.TestCase):
                                  b"\xff" * size)
                 self.check_only(0)
 
+    def test_small_logfile_is_resized(self):
+        fixture = Image(self.image)
+        record = fixture.record(2)
+        offset = fixture.attr(record)
+        size = u64(record, offset + 48)
+        struct.pack_into("<QQ", record, offset + 48, 1 << 20, 1 << 20)
+        fixture.write_record(2, record)
+        self.copy_mirror_record(fixture, 2,
+                                fixture.mirror_offset // fixture.cluster_size)
+        output = self.check_only(4)
+        self.assertIn("$LogFile is smaller than Windows requires", output)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        fixture = Image(self.image)
+        record = fixture.record(2)
+        offset = fixture.attr(record)
+        self.assertEqual(u64(record, offset + 48), size)
+        self.assertEqual(fixture.read_stream(fixture.runs(record, offset), 0, size),
+                         b"\xff" * size)
+        self.check_only(0)
+
     @staticmethod
     def sds_runs(fixture):
         record = fixture.record(9)

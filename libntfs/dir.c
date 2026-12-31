@@ -653,6 +653,22 @@ u64 ntfs_inode_lookup_by_mbsname(ntfs_inode *dir_ni, const char *name)
 	return (inum);
 }
 
+void ntfs_dir_forget_missing_names(ntfs_inode *dir_ni)
+{
+#if CACHE_LOOKUP_SIZE
+	struct CACHED_LOOKUP item;
+
+	if (!dir_ni->vol->lookup_cache)
+		return;
+	item.name = (const char*)NULL;
+	item.namesize = 0;
+	item.parent = dir_ni->mft_no;
+	item.inum = (u64)-1;
+	ntfs_invalidate_cache(dir_ni->vol->lookup_cache, GENERIC(&item),
+			lookup_cache_inv_compare, CACHE_NOHASH);
+#endif
+}
+
 /**
  * ntfs_pathname_to_inode - Find the inode which represents the given pathname
  * @vol:       An ntfs volume obtained from ntfs_mount

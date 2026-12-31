@@ -77,6 +77,7 @@ extern ntfs_inode *ntfs_create_symlink(ntfs_inode *dir_ni, le32 securid,
 		const ntfschar *name, u8 name_len, const ntfschar *target,
 		int target_len);
 extern int ntfs_check_empty_dir(ntfs_inode *ni);
+extern void ntfs_dir_forget_missing_names(ntfs_inode *dir_ni);
 extern int ntfs_delete(ntfs_volume *vol, const char *path,
 		ntfs_inode *ni, ntfs_inode *dir_ni, const ntfschar *name,
 		u8 name_len);

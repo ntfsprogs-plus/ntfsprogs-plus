@@ -2223,6 +2223,89 @@ class JournalTests(unittest.TestCase):
     def test_renamed_orphan_without_dos_name_becomes_posix(self):
         self.assert_renamed_orphan(True, [(None, 0)])
 
+    def extend_names(self):
+        listing = fixtures.command("ntfsls", "-a", "-p", "/$Extend", self.path)
+        self.assertEqual(listing.returncode, 0, listing.stderr.decode())
+        return sorted(listing.stdout.decode().split())
+
+    def quota_defaults_flags(self, number):
+        self.image = fixtures.Image(self.path)
+        record = self.image.record(number)
+        attr = self.image.attr(record, 0x90, "$Q")
+        header = attr + fixtures.u16(record, attr + 20) + 16
+        entry = header + fixtures.u32(record, header)
+        while not fixtures.u16(record, entry + 12) & 2:
+            if fixtures.u32(record, entry + 16) == 1:
+                return fixtures.u32(record, entry + fixtures.u16(record, entry) + 4)
+            entry += fixtures.u16(record, entry + 8)
+        return None
+
+    def test_missing_extend_files_are_created(self):
+        for name in ("$ObjId", "$Quota", "$Reparse"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.fixture_operation("--unlink", self.path, 11, name)
+                self.assertNotIn(name, self.extend_names())
+                self.assertIn(name + " is missing", self.result(4, "-n"))
+                self.result(1)
+                self.result(0, "-n")
+                self.assertEqual(self.extend_names(), ["$ObjId", "$Quota", "$Reparse"])
+                self.image = fixtures.Image(self.path)
+                number = self.image.find(name)
+                self.assertEqual(fixtures.u16(self.image.record(number), 22) & 0xd, 0xd)
+                if name == "$Quota":
+                    self.assertEqual(self.quota_defaults_flags(number), 0x201)
+
+    def test_recreated_extend_indexes_are_refilled(self):
+        number = self.object_id_file("objid.bin", bytes(range(1, 17)))
+        source = self.directory / "link.bin"
+        source.write_bytes(b"link")
+        run = fixtures.command("ntfscp", self.path, source, "/link.bin")
+        self.assertEqual(run.returncode, 0, (run.stdout + run.stderr).decode())
+        link = fixtures.Image(self.path).find("link.bin")
+        self.fixture_operation("--reparse", self.path, link)
+        self.result(0, "-n")
+        self.fixture_operation("--unlink", self.path, 11, "$ObjId")
+        self.fixture_operation("--unlink", self.path, 11, "$Reparse")
+        self.result(4, "-n")
+        output = self.result(1)
+        self.assertIn("$Reparse index: 1 missing", output)
+        self.assertIn("errors:4, fixed:4", output)
+        self.result(0, "-n")
+
+    def test_extra_extend_files_are_unlinked(self):
+        self.fixture_operation("--link", self.path, 26, 11, "$REPARSE")
+        extra = int(self.fixture_operation("--mkdir", self.path, 11, "$QUOTA"))
+        self.result(4, "-n")
+        output = self.result(1)
+        self.assertIn("Inode(26): $Extend holds more than one $Reparse", output)
+        self.assertIn("Inode(%d): $Extend holds more than one $Quota" % extra, output)
+        self.result(0, "-n")
+        self.assertEqual(self.extend_names(), ["$ObjId", "$Quota", "$Reparse"])
+        self.image = fixtures.Image(self.path)
+        self.assertEqual(fixtures.u16(self.image.record(26), 18), 1)
+        self.assertEqual(fixtures.u16(self.image.record(extra), 22) & 1, 0)
+
+    def test_extend_file_flags_are_restored(self):
+        record = self.image.record(25)
+        struct.pack_into("<H", record, 22, 1)
+        self.image.write_record(25, record)
+        self.result(4, "-n")
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(fixtures.u16(fixtures.Image(self.path).record(25), 22), 0xd)
+
+    def test_extend_directory_index_is_rebuilt(self):
+        record = self.image.record(11)
+        attr = self.image.attr(record, 0x90, "$I30")
+        name = attr + fixtures.u16(record, attr + 10)
+        record[name:name + 8] = "$X30".encode("utf-16le")
+        self.image.write_record(11, record)
+        self.assertIn("$Extend has no directory index", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(self.extend_names(), ["$ObjId", "$Quota", "$Reparse"])
+
     def filename_parents(self, number):
         record = self.image.record(number)
         parents = []

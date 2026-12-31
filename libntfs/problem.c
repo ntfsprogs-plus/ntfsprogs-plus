@@ -441,6 +441,18 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_SECURE_SDS_MISSING,
 		"Inode(@In): $Secure $SDS stream is missing. Recreate it with the default security descriptors",
 	},
+	{ PR_EXTEND_NOT_DIRECTORY,
+		"Inode(@In): $Extend has no directory index. Rebuild it",
+	},
+	{ PR_EXTEND_FILE_MISSING,
+		"$Extend/@IN is missing. Create it",
+	},
+	{ PR_EXTEND_FILE_EXTRA,
+		"Inode(@In): $Extend holds more than one @IN file. Remove the extra name",
+	},
+	{ PR_EXTEND_FILE_FLAGS,
+		"Inode(@In): $Extend/@IN has wrong record flags or file attributes. Fix them",
+	},
 	{ 0, },
 };
 

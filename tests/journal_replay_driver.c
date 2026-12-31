@@ -16,6 +16,8 @@
 #include "unistr.h"
 #include "object_id.h"
 #include "index.h"
+#include "bitmap.h"
+#include "reparse.h"
 
 static struct ntfs_device_operations *original_ops;
 static struct ntfs_device_operations fault_ops;
@@ -243,6 +245,51 @@ out:
 	return ret ? 1 : 0;
 }
 
+static int fixture_unlink(char **argv)
+{
+	ntfs_volume *vol = ntfs_mount(argv[2], 0);
+	ntfs_inode *dir = NULL, *ni = NULL;
+	ntfs_attr_search_ctx *ctx = NULL;
+	ntfschar *name = NULL;
+	u64 inum;
+	int length, ret = -1;
+
+	if (!vol)
+		return 2;
+	length = ntfs_mbstoucs(argv[4], &name);
+	dir = ntfs_inode_open(vol, strtoull(argv[3], NULL, 10));
+	if (length < 0 || !dir)
+		goto out;
+	inum = ntfs_inode_lookup_by_name(dir, name, length);
+	if (inum == (u64)-1)
+		goto out;
+	ni = ntfs_inode_open(vol, MREF(inum));
+	if (!ni)
+		goto out;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx || ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0,
+			CASE_SENSITIVE, 0, NULL, 0, ctx) ||
+			ntfs_index_remove(dir, ni, (u8 *)ctx->attr +
+				le16_to_cpu(ctx->attr->value_offset),
+				le32_to_cpu(ctx->attr->value_length)))
+		goto out;
+	ni->mrec->flags &= ~MFT_RECORD_IN_USE;
+	ntfs_inode_mark_dirty(ni);
+	ret = ntfs_bitmap_clear_bit(vol->mftbmp_na, ni->mft_no);
+out:
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	free(name);
+	if (ntfs_inode_close(ni))
+		ret = -1;
+	if (ntfs_inode_close(dir))
+		ret = -1;
+	errno = 0;
+	if (ntfs_umount(vol, FALSE))
+		ret = -1;
+	return ret ? 1 : 0;
+}
+
 static int fixture_extent(char **argv)
 {
 	ntfs_volume *vol = ntfs_mount(argv[2], 0);
@@ -292,6 +339,26 @@ static int fixture_objid(char **argv)
 	ni = ntfs_inode_open(vol, strtoull(argv[3], NULL, 10));
 	if (ni)
 		ret = ntfs_set_ntfs_object_id(ni, guid, sizeof(guid), 0);
+	if (ntfs_inode_close(ni))
+		ret = -1;
+	errno = 0;
+	if (ntfs_umount(vol, FALSE))
+		ret = -1;
+	return ret ? 1 : 0;
+}
+
+static int fixture_reparse(char **argv)
+{
+	ntfs_volume *vol = ntfs_mount(argv[2], 0);
+	ntfschar target[] = { const_cpu_to_le16('t'), const_cpu_to_le16('o') };
+	ntfs_inode *ni;
+	int ret = -1;
+
+	if (!vol)
+		return 2;
+	ni = ntfs_inode_open(vol, strtoull(argv[3], NULL, 10));
+	if (ni)
+		ret = ntfs_reparse_set_wsl_symlink(ni, target, 2);
 	if (ntfs_inode_close(ni))
 		ret = -1;
 	errno = 0;
@@ -392,6 +459,10 @@ int main(int argc, char **argv)
 		return fixture_extent(argv);
 	if (argc == 5 && !strcmp(argv[1], "--objid"))
 		return fixture_objid(argv);
+	if (argc == 5 && !strcmp(argv[1], "--unlink"))
+		return fixture_unlink(argv);
+	if (argc == 4 && !strcmp(argv[1], "--reparse"))
+		return fixture_reparse(argv);
 	if (argc == 3 && !strcmp(argv[1], "--usnjrnl"))
 		return fixture_usnjrnl(argv);
 	if (argc != 2)

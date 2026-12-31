@@ -502,6 +502,10 @@ static struct ntfs_problem problem_table[] = {
 		"Inode(@In): name(@IN) is stored twice. Remove the copy",
 		PR_PREEN_NOMSG,
 	},
+	{ PR_MFT_BITMAP_BIT_CLEAR,
+		"Inode(@In): record is in use but its MFT bitmap bit is clear. Set it",
+		PR_PREEN_NOMSG,
+	},
 	{ 0, },
 };
 

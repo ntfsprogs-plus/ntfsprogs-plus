@@ -1749,6 +1749,29 @@ class JournalTests(unittest.TestCase):
             record[value] &= ~(1 << (number % 8))
             self.image.write_record(0, record)
 
+    def test_garbage_attribute_list_is_rebuilt(self):
+        payload = bytes(range(256)) * 16
+        source = self.directory / "garbage.bin"
+        source.write_bytes(payload)
+        run = fixtures.command("ntfscp", self.path, source, "/garbage.bin")
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        self.image = fixtures.Image(self.path)
+        base = self.image.find("garbage.bin")
+        self.fixture_operation("--extent", self.path, base, "0x80")
+        record = self.image.record(base)
+        attr = self.image.attr(record, 0x20)
+        self.assertEqual(record[attr + 8], 0)
+        value = attr + fixtures.u16(record, attr + 20)
+        length = fixtures.u32(record, attr + 16)
+        record[value:value + length] = (b"asdf\n" * length)[:length]
+        self.image.write_record(base, record)
+        self.result(4, "-n")
+        self.result(1)
+        self.result(0, "-n")
+        run = fixtures.command("ntfscat", self.path, "/garbage.bin")
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        self.assertEqual(run.stdout, payload)
+
     def test_extent_of_deleted_base_is_released(self):
         for extent_bitmap in ("set", "clear"):
             with self.subTest(extent_bitmap=extent_bitmap):

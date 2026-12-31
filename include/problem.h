@@ -146,6 +146,7 @@ typedef enum {
 	PR_FN_DOS_WIN32_IDENTICAL,
 	PR_FN_WIN32_NAME_MISSING,
 	PR_FN_DOS_NAME_MISSING,
+	PR_SECURE_SII_REBUILD,
 } problem_code_t;
 
 typedef struct problem_context {

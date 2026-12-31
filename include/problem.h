@@ -166,6 +166,7 @@ typedef enum {
 	PR_MFT_RECORD_NUMBER_MISMATCH,
 	PR_EA_INFO_MISMATCH,
 	PR_SI_SPARSE_FLAG_UNUSED,
+	PR_BADCLUS_ADD,
 } problem_code_t;
 
 typedef struct problem_context {

@@ -95,6 +95,14 @@ cannot be replayed stops the check, except in interactive mode
 .RB ( \-r ),
 which asks first.
 .TP
+.B \-\-scan\-bad
+After the other checks, read every cluster of the volume. Unreadable free
+clusters are added to $BadClus:$Bad and marked in use. Unreadable clusters that
+belong to a file are reported and left as errors; their data cannot be
+recovered. With
+.BR \-n ,
+the clusters are only reported. This reads the whole volume and can take long.
+.TP
 .B \-y \-\-verbose
 
 .TP

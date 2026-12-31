@@ -10806,9 +10806,7 @@ static void ntfsck_verify_extent_records(ntfs_volume *vol)
 			 * corrupted base flags or stale references must never cascade into extent
 			 * loss.
 			 */
-			if (!ntfs_fsck_mftbmp_get(vol, base_no) || !base_seq ||
-					base_seq !=
-					le16_to_cpu(base_ni->mrec->sequence_number)) {
+			if (!ntfs_fsck_mftbmp_get(vol, base_no) || !base_seq) {
 				ntfsck_close_inode(base_ni);
 				continue;
 			}

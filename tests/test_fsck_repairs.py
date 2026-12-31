@@ -407,6 +407,24 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"kept")
         self.check_only(0)
 
+    def test_duplicate_instance_tags_are_renumbered(self):
+        fixture, number = self.add_file("instance.bin", b"instance payload")
+        record = fixture.record(number)
+        si = fixture.attr(record, 0x10)
+        data = fixture.attr(record)
+        record[data + 14:data + 16] = record[si + 14:si + 16]
+        fixture.write_record(number, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        record = Image(self.image).record(number)
+        tags = [u16(record, offset + 14) for offset, _, _ in Image.attrs(record)]
+        self.assertEqual(len(tags), len(set(tags)))
+        self.assertLess(max(tags), u16(record, 40))
+        result = command("ntfscat", self.image, "/instance.bin")
+        self.check_result(result, 0)
+        self.assertEqual(result.stdout, b"instance payload")
+        self.check_only(0)
+
     def test_primary_boot_jump_is_recovered_from_backup(self):
         fixture = Image(self.image)
         fixture.write(0, bytes(3))

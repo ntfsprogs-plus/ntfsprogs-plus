@@ -124,6 +124,7 @@ typedef enum {
 	PR_OBJID_ENTRY_STALE,
 	PR_OBJID_ENTRY_MISSING,
 	PR_OBJID_DUPLICATE,
+	PR_MFT_INSTANCE_DUPLICATE,
 } problem_code_t;
 
 typedef struct problem_context {

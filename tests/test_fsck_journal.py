@@ -2172,6 +2172,57 @@ class JournalTests(unittest.TestCase):
         self.assert_names_repaired([("d", "SAME.TXT", 1), ("d", "SAME.TXU", 2, "SAME.TXT")],
                                    [("d", "SAME.TXT", 3)], "are identical")
 
+    def test_nameless_orphan_gets_posix_name(self):
+        parent = int(self.fixture_operation("--mkdir", self.path, 5, "d"))
+        number = int(self.fixture_operation("--mkfile", self.path, parent, "lost.bin"))
+        self.fixture_operation("--unname", self.path, number, parent, "lost.bin")
+        self.result(4, "-n")
+        run = subprocess.run([str(BUILD_DIR / "src" / "ntfsck"), "-r", str(self.path)],
+                             input=b"y\n" * 8, capture_output=True, timeout=30)
+        output = (run.stdout + run.stderr).decode(errors="replace")
+        self.assertEqual(run.returncode, 1, output)
+        self.assertIn("has no $FILE_NAME", output)
+        self.assertNotIn("has no DOS name", output)
+        self.result(0, "-n")
+        self.image = fixtures.Image(self.path)
+        lost = self.image.find("lost+found")
+        name = "FSCK_#%d" % number
+        self.assertEqual(self.record_names(number), [(lost, name, 0)])
+        self.fixture_operation("--delete", self.path, number, lost, name)
+        self.result(0, "-n")
+
+    def renamed_orphan_fixture(self, dos_clash):
+        number, _ = self.names_fixture([("d", "Long Name.txt", 1), ("d", "LONGNA~1.TXT", 2)])
+        lost = int(self.fixture_operation("--mkdir", self.path, 5, "lost+found"))
+        self.fixture_operation("--mkfile", self.path, lost, "Long Name.txt")
+        if dos_clash:
+            self.fixture_operation("--mkfile", self.path, lost, "LONGNA~1.TXT")
+        record = self.image.record(number)
+        for offset, typ, _ in self.image.attrs(record):
+            if typ == 0x30:
+                value = offset + fixtures.u16(record, offset + 20)
+                struct.pack_into("<Q", record, value, (1 << 48) | 1000)
+        self.image.write_record(number, record)
+        return number, lost
+
+    def assert_renamed_orphan(self, dos_clash, expected):
+        number, lost = self.renamed_orphan_fixture(dos_clash)
+        self.result(4, "-n")
+        self.result(1)
+        self.result(0, "-n")
+        name = "FSCK_#%d" % number
+        expected = sorted((lost, n if n else name, space) for n, space in expected)
+        self.assertEqual(self.record_names(number), expected)
+        self.assertEqual(sorted(self.index_names(lost, number)), expected)
+        self.fixture_operation("--delete", self.path, number, lost, name)
+        self.result(0, "-n")
+
+    def test_renamed_orphan_keeps_its_dos_name(self):
+        self.assert_renamed_orphan(False, [(None, 1), ("LONGNA~1.TXT", 2)])
+
+    def test_renamed_orphan_without_dos_name_becomes_posix(self):
+        self.assert_renamed_orphan(True, [(None, 0)])
+
     def filename_parents(self, number):
         record = self.image.record(number)
         parents = []

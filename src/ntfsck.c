@@ -6298,6 +6298,296 @@ out:
 	ntfs_inode_close(ni);
 }
 
+struct ntfsck_objid_note {
+	u64 mft_no;
+	GUID guid;
+	u8 ext[48];
+};
+
+static struct ntfsck_objid_note *objid_notes;
+static size_t nr_objid_notes, alloc_objid_notes;
+
+static void ntfsck_clear_objid_notes(void)
+{
+	free(objid_notes);
+	objid_notes = NULL;
+	nr_objid_notes = alloc_objid_notes = 0;
+}
+
+static int ntfsck_remove_object_id_attr(ntfs_inode *ni)
+{
+	ntfs_attr *na;
+	int ret = STATUS_ERROR;
+
+	na = ntfs_attr_open(ni, AT_OBJECT_ID, AT_UNNAMED, 0);
+	if (!na)
+		return STATUS_ERROR;
+	if (!ntfs_attr_rm(na)) {
+		ntfs_inode_mark_dirty(ni);
+		ret = STATUS_OK;
+	}
+	ntfs_attr_close(na);
+	return ret;
+}
+
+static void ntfsck_check_object_id(ntfs_inode *ni)
+{
+	ntfs_attr_search_ctx *ctx;
+	struct ntfsck_objid_note *note = NULL;
+	problem_context_t pctx = {0, };
+	ATTR_RECORD *a;
+	u32 len;
+
+	if (ni->vol->major_ver < 3 || ni->mft_no < FILE_first_user ||
+			!ntfs_attr_exist(ni, AT_OBJECT_ID, AT_UNNAMED, 0))
+		return;
+
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		return;
+	if (ntfs_attr_lookup(AT_OBJECT_ID, AT_UNNAMED, 0, CASE_SENSITIVE, 0,
+				NULL, 0, ctx)) {
+		ntfs_attr_put_search_ctx(ctx);
+		return;
+	}
+	a = ctx->attr;
+	len = a->non_resident ? 0 : le32_to_cpu(a->value_length);
+	if (len != sizeof(GUID) && len != sizeof(OBJECT_ID_ATTR)) {
+		ntfs_attr_put_search_ctx(ctx);
+		ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, ni->mrec,
+				NULL, NULL);
+		fsck_err_found();
+		if (ntfs_fix_problem(ni->vol, PR_OBJID_ATTR_CORRUPTED, &pctx) &&
+				!ntfsck_remove_object_id_attr(ni))
+			fsck_err_fixed();
+		return;
+	}
+
+	if (nr_objid_notes &&
+			objid_notes[nr_objid_notes - 1].mft_no == ni->mft_no)
+		note = &objid_notes[nr_objid_notes - 1];
+	if (!note) {
+		if (nr_objid_notes == alloc_objid_notes) {
+			struct ntfsck_objid_note *tmp;
+			size_t n = alloc_objid_notes ?
+				alloc_objid_notes * 2 : 64;
+
+			tmp = ntfs_realloc(objid_notes, n * sizeof(*tmp));
+			if (!tmp) {
+				ntfs_attr_put_search_ctx(ctx);
+				return;
+			}
+			objid_notes = tmp;
+			alloc_objid_notes = n;
+		}
+		note = &objid_notes[nr_objid_notes++];
+	}
+	memset(note, 0, sizeof(*note));
+	note->mft_no = ni->mft_no;
+	memcpy(&note->guid, (u8 *)a + le16_to_cpu(a->value_offset),
+			sizeof(GUID));
+	if (len == sizeof(OBJECT_ID_ATTR))
+		memcpy(note->ext, (u8 *)a + le16_to_cpu(a->value_offset) +
+				sizeof(GUID), sizeof(note->ext));
+	ntfs_attr_put_search_ctx(ctx);
+}
+
+static int ntfsck_objid_note_cmp(const void *a, const void *b)
+{
+	const struct ntfsck_objid_note *x = a, *y = b;
+
+	return x->mft_no < y->mft_no ? -1 : x->mft_no > y->mft_no;
+}
+
+static BOOL ntfsck_objid_entry_backed(ntfs_volume *vol, const GUID *guid,
+		u64 mref)
+{
+	ntfs_inode *ni;
+	ntfs_attr_search_ctx *ctx;
+	BOOL backed = FALSE;
+
+	if (!MSEQNO(mref) || MREF(mref) >=
+			(u64)(vol->mft_na->initialized_size >>
+				vol->mft_record_size_bits))
+		return FALSE;
+
+	ni = ntfs_inode_open(vol, mref);
+	if (!ni)
+		return FALSE;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (ctx && !ntfs_attr_lookup(AT_OBJECT_ID, AT_UNNAMED, 0,
+				CASE_SENSITIVE, 0, NULL, 0, ctx) &&
+			!ctx->attr->non_resident &&
+			le32_to_cpu(ctx->attr->value_length) >= sizeof(GUID) &&
+			!memcmp((u8 *)ctx->attr +
+				le16_to_cpu(ctx->attr->value_offset), guid,
+				sizeof(GUID)))
+		backed = TRUE;
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	ntfs_inode_close(ni);
+	return backed;
+}
+
+static int ntfsck_add_objid_entry(ntfs_index_context *xo,
+		const struct ntfsck_objid_note *note, u16 seq_no)
+{
+	struct {
+		INDEX_ENTRY_HEADER header;
+		GUID key;
+		OBJ_ID_INDEX_DATA data;
+	} __attribute__((__packed__)) ie;
+
+	memset(&ie, 0, sizeof(ie));
+	ie.header.data_offset = cpu_to_le16(sizeof(INDEX_ENTRY_HEADER) +
+			sizeof(GUID));
+	ie.header.data_length = cpu_to_le16(sizeof(OBJ_ID_INDEX_DATA));
+	ie.header.length = cpu_to_le16(sizeof(ie));
+	ie.header.key_length = cpu_to_le16(sizeof(GUID));
+	ie.key = note->guid;
+	ie.data.mft_reference = MK_LE_MREF(note->mft_no, seq_no);
+	memcpy(ie.data.extended_info, note->ext, sizeof(note->ext));
+	ntfs_index_ctx_reinit(xo);
+	return ntfs_ie_add(xo, (INDEX_ENTRY *)&ie);
+}
+
+static void ntfsck_check_object_id_index(ntfs_volume *vol)
+{
+	ntfs_inode *ni, *dir_ni;
+	ntfs_index_context *xo;
+	INDEX_ENTRY *ie;
+	GUID key;
+	GUID *stale = NULL;
+	size_t nr_stale = 0, alloc_stale = 0, i;
+	problem_context_t pctx = {0, };
+	u64 inum;
+
+	if (vol->major_ver < 3)
+		goto out_notes;
+	dir_ni = ntfs_inode_open(vol, FILE_Extend);
+	if (!dir_ni)
+		goto out_notes;
+	inum = ntfs_inode_lookup_by_mbsname(dir_ni, "$ObjId");
+	ntfs_inode_close(dir_ni);
+	if (inum == (u64)-1)
+		goto out_notes;
+	ni = ntfs_inode_open(vol, inum);
+	if (!ni)
+		goto out_notes;
+	xo = ntfs_index_ctx_get(ni, NTFS_INDEX_O, 2);
+	if (!xo) {
+		ntfs_inode_close(ni);
+		goto out_notes;
+	}
+
+	memset(&key, 0, sizeof(key));
+	if (ntfs_index_lookup(&key, sizeof(key), xo) && errno != ENOENT)
+		goto out;
+
+	ie = xo->entry;
+	if (ie && (ie->ie_flags & INDEX_ENTRY_END))
+		ie = ntfs_index_next(ie, xo);
+
+	while (ie) {
+		u64 mref = 0;
+		BOOL bad;
+
+		if (le16_to_cpu(ie->key_length) != sizeof(GUID)) {
+			ie = ntfs_index_next(ie, xo);
+			continue;
+		}
+		bad = le16_to_cpu(ie->data_length) < sizeof(leMFT_REF) ||
+			le16_to_cpu(ie->data_offset) +
+			le16_to_cpu(ie->data_length) > le16_to_cpu(ie->length);
+		memcpy(&key, &ie->key, sizeof(key));
+		if (!bad)
+			mref = le64_to_cpu(*(leMFT_REF *)((u8 *)ie +
+					le16_to_cpu(ie->data_offset)));
+		if (bad || !ntfsck_objid_entry_backed(vol, &key, mref)) {
+			if (nr_stale == alloc_stale) {
+				GUID *tmp;
+
+				alloc_stale = alloc_stale ? alloc_stale * 2 : 16;
+				tmp = ntfs_realloc(stale,
+						alloc_stale * sizeof(*stale));
+				if (!tmp)
+					break;
+				stale = tmp;
+			}
+			stale[nr_stale++] = key;
+		}
+		ie = ntfs_index_next(ie, xo);
+	}
+
+	for (i = 0; i < nr_stale; i++) {
+		pctx.inum = inum;
+		fsck_err_found();
+		if (!ntfs_fix_problem(vol, PR_OBJID_ENTRY_STALE, &pctx))
+			continue;
+		ntfs_index_ctx_reinit(xo);
+		if (!ntfs_index_lookup(&stale[i], sizeof(stale[i]), xo) &&
+				!ntfs_index_rm(xo))
+			fsck_err_fixed();
+	}
+
+	qsort(objid_notes, nr_objid_notes, sizeof(*objid_notes),
+			ntfsck_objid_note_cmp);
+	for (i = 0; i < nr_objid_notes; i++) {
+		struct ntfsck_objid_note *note = &objid_notes[i];
+		ntfs_inode *fni;
+
+		if (i + 1 < nr_objid_notes &&
+				objid_notes[i + 1].mft_no == note->mft_no)
+			continue;
+		u64 mref;
+		u16 seq_no;
+
+		fni = ntfs_inode_open(vol, note->mft_no);
+		if (!fni)
+			continue;
+		seq_no = le16_to_cpu(fni->mrec->sequence_number);
+		pctx.inum = note->mft_no;
+		pctx.ni = fni;
+
+		ntfs_index_ctx_reinit(xo);
+		if (!ntfs_index_lookup(&note->guid, sizeof(GUID), xo)) {
+			INDEX_ENTRY *e = xo->entry;
+
+			if (le16_to_cpu(e->data_length) < sizeof(leMFT_REF) ||
+					le16_to_cpu(e->data_offset) +
+					le16_to_cpu(e->data_length) >
+					le16_to_cpu(e->length)) {
+				pctx.ni = NULL;
+				ntfs_inode_close(fni);
+				continue;
+			}
+			mref = le64_to_cpu(*(leMFT_REF *)((u8 *)e +
+					le16_to_cpu(e->data_offset)));
+			if (MREF(mref) != note->mft_no) {
+				fsck_err_found();
+				if (ntfs_fix_problem(vol, PR_OBJID_DUPLICATE,
+							&pctx) &&
+						!ntfsck_remove_object_id_attr(fni))
+					fsck_err_fixed();
+			}
+		} else if (errno == ENOENT) {
+			fsck_err_found();
+			if (ntfs_fix_problem(vol, PR_OBJID_ENTRY_MISSING,
+						&pctx) &&
+					!ntfsck_add_objid_entry(xo, note, seq_no))
+				fsck_err_fixed();
+		}
+		pctx.ni = NULL;
+		ntfs_inode_close(fni);
+	}
+out:
+	free(stale);
+	ntfs_index_ctx_put(xo);
+	ntfs_inode_close(ni);
+out_notes:
+	ntfsck_clear_objid_notes();
+}
+
 /*
  * One collected $Extend/$Deleted directory entry: enough to reopen the child
  * and hand its exact name to ntfs_delete().
@@ -6743,6 +7033,7 @@ static int ntfsck_check_inode(ntfs_inode *ni, INDEX_ENTRY *ie,
 
 	/* validate reparse point ($REPARSE_POINT / $Extend/$Reparse) */
 	ntfsck_check_reparse(ni);
+	ntfsck_check_object_id(ni);
 
 	/* validate $SI security_id against $Secure's $SII index */
 	ntfsck_check_security_id(ni);
@@ -6929,6 +7220,7 @@ static int ntfsck_check_orphan_inode(ntfs_inode *parent_ni, ntfs_inode *ni)
 	 */
 	ntfsck_check_ea(ni);
 	ntfsck_check_reparse(ni);
+	ntfsck_check_object_id(ni);
 	ntfsck_check_security_id(ni);
 	ntfsck_check_usn(ni);
 	ntfsck_check_compressed(ni);
@@ -12533,6 +12825,7 @@ static int ntfsck_run_repair_passes(ntfs_volume *vol, BOOL *orphan_changed)
 	orphan_recovery_changed = FALSE;
 	ntfsck_clear_orphan_list();
 	orphan_cnt = 0;
+	ntfsck_clear_objid_notes();
 	corrupt_nonresident_runlists = 0;
 	preserve_existing_allocations = FALSE;
 	saved_fixup_suppress = NVolFsckSuppressFixupWarn(vol);
@@ -12664,6 +12957,7 @@ static int ntfsck_run_repair_passes(ntfs_volume *vol, BOOL *orphan_changed)
 	ntfsck_check_reparse_index(vol);
 	ntfsck_ask_reparse_index_repairs(vol);
 	ntfsck_apply_deferred_reparse_repairs(vol);
+	ntfsck_check_object_id_index(vol);
 
 out:
 	if (badclus.ni) {

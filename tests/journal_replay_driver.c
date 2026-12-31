@@ -14,6 +14,7 @@
 #include "logging.h"
 #include "journal_replay.h"
 #include "unistr.h"
+#include "object_id.h"
 
 static struct ntfs_device_operations *original_ops;
 static struct ntfs_device_operations fault_ops;
@@ -165,6 +166,28 @@ out:
 	return ret ? 1 : 0;
 }
 
+static int fixture_objid(char **argv)
+{
+	ntfs_volume *vol = ntfs_mount(argv[2], 0);
+	ntfs_inode *ni = NULL;
+	char guid[16];
+	int i, ret = -1;
+
+	if (!vol)
+		return 2;
+	for (i = 0; i < 16; i++)
+		sscanf(argv[4] + 2 * i, "%2hhx", (unsigned char *)&guid[i]);
+	ni = ntfs_inode_open(vol, strtoull(argv[3], NULL, 10));
+	if (ni)
+		ret = ntfs_set_ntfs_object_id(ni, guid, sizeof(guid), 0);
+	if (ntfs_inode_close(ni))
+		ret = -1;
+	errno = 0;
+	if (ntfs_umount(vol, FALSE))
+		ret = -1;
+	return ret ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct ntfs_device *dev;
@@ -177,6 +200,8 @@ int main(int argc, char **argv)
 		return fixture_name(argc, argv);
 	if (argc == 5 && !strcmp(argv[1], "--extent"))
 		return fixture_extent(argv);
+	if (argc == 5 && !strcmp(argv[1], "--objid"))
+		return fixture_objid(argv);
 	if (argc != 2)
 		return 2;
 	ntfs_log_set_handler(ntfs_log_handler_outerr);

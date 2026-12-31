@@ -120,6 +120,10 @@ typedef enum {
 	PR_IDX_BITMAP_WITHOUT_IA,
 	PR_IDX_BITMAP_MISSING,
 	PR_IDX_IA_EMPTY,
+	PR_OBJID_ATTR_CORRUPTED,
+	PR_OBJID_ENTRY_STALE,
+	PR_OBJID_ENTRY_MISSING,
+	PR_OBJID_DUPLICATE,
 } problem_code_t;
 
 typedef struct problem_context {

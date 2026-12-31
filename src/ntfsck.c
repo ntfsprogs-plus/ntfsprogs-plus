@@ -8256,7 +8256,7 @@ static void ntfsck_validate_index_blocks(ntfs_volume *vol,
 	BOOL is_i30 = ictx->name_len == 4 &&
 			!memcmp(ictx->name, NTFS_INDEX_I30, 4 * sizeof(ntfschar));
 
-	/* NULL for a collation rule without a comparator (e.g. SID). */
+	/* NULL for a collation rule without a comparator. */
 	collate = ntfs_get_collate_function(ir->collation_rule);
 
 	ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, ni->mrec, NULL, NULL);

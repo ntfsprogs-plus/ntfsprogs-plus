@@ -203,6 +203,22 @@ static int ntfs_collate_ntofs_security_hash(ntfs_volume *vol __attribute__((unus
 	return rc;
 }
 
+static int ntfs_collate_ntofs_sid(ntfs_volume *vol __attribute__((unused)),
+		const void *data1, const int data1_len,
+		const void *data2, const int data2_len)
+{
+	int rc;
+
+	if (data1_len <= 0 || data2_len <= 0) {
+		ntfs_log_error("data1_len or data2_len not valid\n");
+		return NTFS_COLLATION_ERROR;
+	}
+	if (data1_len != data2_len)
+		return data1_len < data2_len ? -1 : 1;
+	rc = memcmp(data1, data2, data1_len);
+	return rc < 0 ? -1 : rc > 0;
+}
+
 /**
  * ntfs_collate_file_name - Which of two filenames should be listed first
  * @vol:
@@ -261,6 +277,9 @@ COLLATE ntfs_get_collate_function(COLLATION_RULES cr)
 			break;
 		case COLLATION_NTOFS_ULONGS :
 			collate = ntfs_collate_ntofs_ulongs;
+			break;
+		case COLLATION_NTOFS_SID :
+			collate = ntfs_collate_ntofs_sid;
 			break;
 		default :
 			errno = EOPNOTSUPP;

@@ -956,6 +956,94 @@ static int ntfs_mount_set_dirty(ntfs_volume *vol, MFT_RECORD *m)
 	return 0;
 }
 
+static int ntfs_mount_insert_vol_info(ntfs_volume *vol, MFT_RECORD *m)
+{
+	u32 used = le32_to_cpu(m->bytes_in_use);
+	u32 off = le16_to_cpu(m->attrs_offset);
+	u32 voff = offsetof(ATTR_RECORD, resident_end);
+	u32 alen = (voff + sizeof(VOLUME_INFORMATION) + 7) & ~7;
+	u32 ins = 0, len;
+	u16 inst = le16_to_cpu(m->next_attr_instance);
+	ATTR_RECORD *a;
+	VOLUME_INFORMATION *vi;
+
+	if (used > le32_to_cpu(m->bytes_allocated) ||
+			used > vol->mft_record_size ||
+			alen > le32_to_cpu(m->bytes_allocated) - used)
+		return -1;
+	for (;;) {
+		if (off + sizeof(le32) > used)
+			return -1;
+		a = (ATTR_RECORD *)((u8 *)m + off);
+		if (!ins && (a->type == AT_END || le32_to_cpu(a->type) >
+					le32_to_cpu(AT_VOLUME_INFORMATION)))
+			ins = off;
+		if (a->type == AT_END)
+			break;
+		if (a->type == AT_VOLUME_INFORMATION ||
+				off + offsetof(ATTR_RECORD, flags) > used)
+			return -1;
+		len = le32_to_cpu(a->length);
+		if (!len || len > used - off)
+			return -1;
+		if (le16_to_cpu(a->instance) >= inst)
+			inst = le16_to_cpu(a->instance) + 1;
+		off += len;
+	}
+	memmove((u8 *)m + ins + alen, (u8 *)m + ins, used - ins);
+	a = (ATTR_RECORD *)((u8 *)m + ins);
+	memset(a, 0, alen);
+	a->type = AT_VOLUME_INFORMATION;
+	a->length = cpu_to_le32(alen);
+	a->name_offset = cpu_to_le16(voff);
+	a->instance = cpu_to_le16(inst);
+	a->value_length = cpu_to_le32(sizeof(VOLUME_INFORMATION));
+	a->value_offset = cpu_to_le16(voff);
+	vi = (VOLUME_INFORMATION *)((u8 *)a + voff);
+	vi->major_ver = 3;
+	vi->minor_ver = 1;
+	vi->flags = VOLUME_IS_DIRTY;
+	m->bytes_in_use = cpu_to_le32(used + alen);
+	m->next_attr_instance = cpu_to_le16(inst + 1);
+	return 0;
+}
+
+static int ntfs_mount_vol_info_recreate(ntfs_volume *vol,
+		const MFT_RECORD *src)
+{
+	int (*before)(struct ntfs_device *) = vol->dev->d_before_write;
+	problem_context_t pctx = {0, };
+	MFT_RECORD *m;
+	int ret = -1;
+
+	if (!NVolFsck(vol) || vol->fsck_vol_info_tried)
+		return -1;
+	vol->fsck_vol_info_tried = TRUE;
+	fsck_err_found();
+	m = ntfs_malloc(vol->mft_record_size);
+	if (!m)
+		return -1;
+	memcpy(m, src, vol->mft_record_size);
+	if (ntfs_mount_insert_vol_info(vol, m)) {
+		ntfs_log_error("Cannot add volume information to $Volume\n");
+		goto out;
+	}
+	if (!ntfs_fix_problem(vol, PR_VOLUME_INFO_MISSING, &pctx))
+		goto out;
+	vol->dev->d_before_write = NULL;
+	if (ntfs_recover_mft(vol, m, vol->mft_lcn, FILE_Volume) ||
+			(!NVolMftMirrBad(vol) &&
+			 ntfs_recover_mft(vol, m, vol->mftmirr_lcn, FILE_Volume))) {
+		vol->dev->d_before_write = before;
+		goto out;
+	}
+	fsck_err_fixed();
+	ret = 0;
+out:
+	free(m);
+	return ret;
+}
+
 /* No copy of $Volume can carry the dirty flag: write nothing. */
 static int ntfs_mount_no_mark(void)
 {
@@ -977,7 +1065,7 @@ static int ntfs_mount_no_mark(void)
 static int ntfs_mount_mark_dirty_from_disk(ntfs_volume *vol)
 {
 	LCN lcn[2] = { vol->mft_lcn, vol->mftmirr_lcn };
-	MFT_RECORD *copy[2], *fix;
+	MFT_RECORD *copy[2], *fix, *bare = NULL;
 	u8 *buf;
 	int k, n = 0, ret = -1;
 
@@ -1001,14 +1089,24 @@ static int ntfs_mount_mark_dirty_from_disk(ntfs_volume *vol)
 		if (ntfs_mount_record_check(vol, FILE_Volume, copy[k]))
 			continue;
 		set = ntfs_mount_set_dirty(vol, copy[k]);
-		if (set < 0)
+		if (set < 0) {
+			if (!bare)
+				bare = copy[k];
 			continue;
+		}
 		if (!set && ntfs_recover_mft(vol, copy[k], lcn[k], FILE_Volume))
 			goto out;
 		n++;
 	}
 	if (n) {
 		ret = 0;
+		goto out;
+	}
+	if (bare) {
+		if (ntfs_mount_vol_info_recreate(vol, bare))
+			ret = ntfs_mount_no_mark();
+		else
+			ret = 0;
 		goto out;
 	}
 	if (ntfs_mount_record_repair(vol, FILE_Volume, copy[0], copy[1], fix) ||
@@ -2186,28 +2284,6 @@ static BOOL ntfs_volume_has_extend(ntfs_volume *vol)
 	return ret;
 }
 
-static int ntfs_volume_info_recreate(ntfs_volume *vol)
-{
-	VOLUME_INFORMATION vi = {
-		.major_ver = 3,
-		.minor_ver = 1,
-		.flags = VOLUME_IS_DIRTY,
-	};
-	int (*before)(struct ntfs_device *) = vol->dev->d_before_write;
-	int ret;
-
-	vol->dev->d_before_write = NULL;
-	ret = ntfs_attr_add(vol->vol_ni, AT_VOLUME_INFORMATION, AT_UNNAMED, 0,
-			(u8 *)&vi, sizeof(vi));
-	if (!ret)
-		ret = ntfs_inode_sync(vol->vol_ni);
-	if (ret) {
-		vol->dev->d_before_write = before;
-		ntfs_log_perror("Failed to recreate $VOLUME_INFORMATION");
-	}
-	return ret;
-}
-
 /**
  * ntfs_device_mount - open ntfs volume
  * @dev:	device to open
@@ -2246,7 +2322,6 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 	unsigned int k;
 	u32 u;
 	BOOL need_fallback_ro;
-	BOOL vol_info_fix = FALSE;
 	problem_code_t attrdef_problem;
 	problem_context_t pctx = {0, };
 
@@ -2490,6 +2565,7 @@ upcase_ok:
 	 * vol structure accordingly.
 	 */
 	ntfs_log_debug("Loading $Volume...\n");
+load_volume:
 	vol->vol_ni = ntfs_inode_open(vol, FILE_Volume);
 	if (!vol->vol_ni) {
 		ntfs_log_perror("Failed to open inode FILE_Volume");
@@ -2503,13 +2579,24 @@ upcase_ok:
 	/* Find the $VOLUME_INFORMATION attribute. */
 	if (ntfs_attr_lookup(AT_VOLUME_INFORMATION, AT_UNNAMED, 0, 0, 0, NULL,
 				0, ctx)) {
+		int write_failures = fsck_write_failures;
+
 		if (errno != ENOENT || !NVolFsck(vol)) {
 			ntfs_log_perror("$VOLUME_INFORMATION attribute not found in "
 					"$Volume");
 			goto error_exit;
 		}
-		fsck_err_found();
-		vol_info_fix = ntfs_fix_problem(vol, PR_VOLUME_INFO_MISSING, &pctx);
+		if (!ntfs_mount_vol_info_recreate(vol, vol->vol_ni->mrec)) {
+			ntfs_attr_put_search_ctx(ctx);
+			ctx = NULL;
+			if (ntfs_inode_close(vol->vol_ni)) {
+				vol->vol_ni = NULL;
+				goto error_exit;
+			}
+			goto load_volume;
+		}
+		if (fsck_write_failures != write_failures)
+			goto error_exit;
 		vol->major_ver = 3;
 		vol->minor_ver = 1;
 		vol->flags = VOLUME_IS_DIRTY;
@@ -2686,12 +2773,6 @@ vol_info_done:
 			errno = EIO;
 			goto error_exit;
 		}
-	}
-
-	if (vol_info_fix) {
-		if (ntfs_volume_info_recreate(vol))
-			goto error_exit;
-		fsck_err_fixed();
 	}
 
 	/* Open $Secure. */

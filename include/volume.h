@@ -397,6 +397,7 @@ struct _ntfs_volume {
 	u8 **fsck_err_seen;	/* pages of "already reported" bits, see ntfs_fsck_first_report() */
 	u32 fsck_err_seen_pages;	/* number of entries in fsck_err_seen */
 	ntfs_mount_flags option_flags;	/* fsck option flags */
+	BOOL fsck_vol_info_tried;
 
 #ifdef XATTR_MAPPINGS
 	struct XATTRMAPPING *xattr_mapping;

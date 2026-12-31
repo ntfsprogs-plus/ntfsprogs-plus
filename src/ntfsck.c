@@ -492,6 +492,7 @@ static BOOL ntfsck_remove_corrupt_file_name(ntfs_volume *vol, u64 mft_no);
 
 #define ntfsck_delete_mft	ntfsck_delete_orphaned_mft
 
+static BOOL ntfsck_repair_raw_attr_list_refs(ntfs_volume *vol, u64 mft_no);
 static ntfs_inode *ntfsck_open_inode(ntfs_volume *vol, u64 mft_no)
 {
 	ntfs_inode *ni;
@@ -502,6 +503,8 @@ static ntfs_inode *ntfsck_open_inode(ntfs_volume *vol, u64 mft_no)
 		if (!ni && ntfsck_rebuild_standard_information(vol, mft_no))
 			ni = ntfs_inode_open(vol, mft_no);
 		if (!ni && ntfsck_remove_corrupt_file_name(vol, mft_no))
+			ni = ntfs_inode_open(vol, mft_no);
+		if (!ni && ntfsck_repair_raw_attr_list_refs(vol, mft_no))
 			ni = ntfs_inode_open(vol, mft_no);
 	}
 	return ni;
@@ -1190,6 +1193,188 @@ static ATTR_RECORD *ntfsck_walk_raw_record(ntfs_volume *vol, MFT_RECORD *m,
 		offset += alen;
 	}
 	return NULL;
+}
+
+static int ntfsck_extent_ref_state(ntfs_volume *vol, u64 base_no,
+		u64 mft_no, u16 *seq_no)
+{
+	MFT_RECORD mrec;
+	s64 pos;
+
+	if (!vol->mft_na || (s64)mft_no + 1 > vol->mft_na->initialized_size >>
+			vol->mft_record_size_bits)
+		return -1;
+	pos = (s64)mft_no << vol->mft_record_size_bits;
+	if (ntfs_attr_pread(vol->mft_na, pos, sizeof(mrec), &mrec) !=
+			sizeof(mrec))
+		return 0;
+	if (!ntfs_is_file_record(mrec.magic) ||
+			MREF_LE(mrec.base_mft_record) != base_no)
+		return -1;
+	*seq_no = le16_to_cpu(mrec.sequence_number);
+	return 1;
+}
+
+static int ntfsck_fix_attr_list_refs(ntfs_volume *vol, ntfs_inode *ni,
+		u64 base_no, u8 *al, u32 *al_len, int *nfixed)
+{
+	u8 *al_end = al + *al_len;
+	u8 *cur = al, *out = al;
+	BOOL changed = FALSE;
+
+	*nfixed = 0;
+
+	while (cur < al_end) {
+		ATTR_LIST_ENTRY *ale = (ATTR_LIST_ENTRY *)cur;
+		u16 ale_len, rec_seq = 0;
+		u64 mft_no;
+		int state;
+		problem_context_t pctx = {0, };
+
+		if (cur + sizeof(ATTR_LIST_ENTRY) > al_end)
+			return -1;
+		ale_len = le16_to_cpu(ale->length);
+		if (ale_len < sizeof(ATTR_LIST_ENTRY) || cur + ale_len > al_end)
+			return -1;
+
+		mft_no = MREF_LE(ale->mft_reference);
+		state = mft_no == base_no ? 2 :
+			ntfsck_extent_ref_state(vol, base_no, mft_no, &rec_seq);
+		if (state == 0)
+			return -1;
+
+		pctx.ni = ni;
+		pctx.inum = base_no;
+		if (state == -1) {
+			fsck_err_found();
+			if (!ntfs_fix_problem(vol, PR_ATTRLIST_ENTRY_EXTENT_INVALID,
+						&pctx))
+				return -1;
+			(*nfixed)++;
+			changed = TRUE;
+			cur += ale_len;
+			continue;
+		}
+
+		memmove(out, cur, ale_len);
+		ale = (ATTR_LIST_ENTRY *)out;
+		if (state == 1 && rec_seq &&
+				rec_seq != MSEQNO_LE(ale->mft_reference)) {
+			fsck_err_found();
+			if (!ntfs_fix_problem(vol, PR_ATTRLIST_ENTRY_SEQNO_MISMATCH,
+						&pctx))
+				return -1;
+			ale->mft_reference = MK_LE_MREF(mft_no, rec_seq);
+			(*nfixed)++;
+			changed = TRUE;
+		}
+		out += ale_len;
+		cur += ale_len;
+	}
+
+	if (!changed || out == al)
+		return changed ? -1 : 0;
+	*al_len = out - al;
+	return 1;
+}
+
+static int ntfsck_repair_attr_list_refs(ntfs_inode *ni)
+{
+	ntfs_attr *na;
+	u8 *al;
+	u32 al_len = ni->attr_list_size;
+	int ret = STATUS_ERROR, nfixed;
+
+	if (!NVolFsck(ni->vol) || !ni->attr_list)
+		return STATUS_ERROR;
+
+	al = ntfs_malloc(al_len);
+	if (!al)
+		return STATUS_ERROR;
+	memcpy(al, ni->attr_list, al_len);
+	if (ntfsck_fix_attr_list_refs(ni->vol, ni, ni->mft_no, al, &al_len,
+				&nfixed) != 1)
+		goto out;
+
+	na = ntfs_attr_open(ni, AT_ATTRIBUTE_LIST, AT_UNNAMED, 0);
+	if (!na)
+		goto out;
+	if (ntfs_attr_truncate(na, al_len) ||
+			ntfs_attr_pwrite(na, 0, al_len, al) != al_len) {
+		ntfs_attr_close(na);
+		goto out;
+	}
+	ntfs_attr_close(na);
+
+	free(ni->attr_list);
+	ni->attr_list = al;
+	ni->attr_list_size = al_len;
+	al = NULL;
+	NInoAttrListSetDirty(ni);
+	ntfs_inode_mark_dirty(ni);
+	while (nfixed--)
+		fsck_err_fixed();
+	ret = STATUS_OK;
+out:
+	free(al);
+	return ret;
+}
+
+static BOOL ntfsck_find_raw_attr_list_cb(ATTR_RECORD *a, u32 offset, void *priv)
+{
+	if (a->type == AT_ATTRIBUTE_LIST && !*(u32 *)priv)
+		*(u32 *)priv = offset;
+	return TRUE;
+}
+
+static BOOL ntfsck_repair_raw_attr_list_refs(ntfs_volume *vol, u64 mft_no)
+{
+	MFT_RECORD *m;
+	ATTR_RECORD *a;
+	u32 al_off = 0, al_len, old_alen, new_alen, biu;
+	BOOL repaired = FALSE;
+	int nfixed;
+
+	if (!NVolFsck(vol))
+		return FALSE;
+
+	m = ntfs_malloc(vol->mft_record_size);
+	if (!m)
+		return FALSE;
+	if (ntfs_mft_record_read(vol, mft_no, m) ||
+			!ntfs_is_file_record(m->magic) ||
+			!(m->flags & MFT_RECORD_IN_USE) || m->base_mft_record ||
+			!ntfsck_walk_raw_record(vol, m,
+				ntfsck_find_raw_attr_list_cb, &al_off) ||
+			!al_off)
+		goto out;
+
+	a = (ATTR_RECORD *)((u8 *)m + al_off);
+	if (a->non_resident)
+		goto out;
+	old_alen = le32_to_cpu(a->length);
+	al_len = le32_to_cpu(a->value_length);
+	if (le16_to_cpu(a->value_offset) + (u64)al_len > old_alen)
+		goto out;
+
+	if (ntfsck_fix_attr_list_refs(vol, NULL, mft_no,
+				(u8 *)a + le16_to_cpu(a->value_offset),
+				&al_len, &nfixed) != 1)
+		goto out;
+
+	biu = le32_to_cpu(m->bytes_in_use);
+	new_alen = (le16_to_cpu(a->value_offset) + al_len + 7) & ~7;
+	memmove((u8 *)a + new_alen, (u8 *)a + old_alen,
+			biu - (al_off + old_alen));
+	a->length = cpu_to_le32(new_alen);
+	a->value_length = cpu_to_le32(al_len);
+	m->bytes_in_use = cpu_to_le32(biu - (old_alen - new_alen));
+	repaired = !ntfs_mft_record_write(vol, mft_no, m);
+	while (repaired && nfixed--)
+		fsck_err_fixed();
+out:
+	ntfs_free(m);
+	return repaired;
 }
 
 struct ntfsck_si_base_walk {
@@ -11630,6 +11815,8 @@ static int ntfsck_scan_mft_record(ntfs_volume *vol, s64 mft_num)
 
 		if (ntfs_inode_attach_all_extents(ni) &&
 				(ntfsck_salvage_extent_seq_no(ni) ||
+				 ntfs_inode_attach_all_extents(ni)) &&
+				(ntfsck_repair_attr_list_refs(ni) ||
 				 ntfs_inode_attach_all_extents(ni)))
 			goto err_check_inode;
 	}

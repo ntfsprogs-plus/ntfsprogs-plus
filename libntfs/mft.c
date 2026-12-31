@@ -392,9 +392,44 @@ static int __ntfs_mft_record_check(ntfs_volume *vol, const MFT_REF mref,
 		while ((space >= (s32)offsetof(ATTR_RECORD, resident_end)) &&
 				(a->type != AT_END)) {
 			if (ntfs_is_valid_attr_type(a) == FALSE) {
-				offset += sizeof(ATTR_TYPES);
+				u32 alen = le32_to_cpu(a->length);
+
+				if (a->type == AT_END || (alen & 7) ||
+						alen < offsetof(ATTR_RECORD, resident_end) ||
+						alen > (u32)space) {
+					offset += sizeof(ATTR_TYPES);
+					a = (ATTR_RECORD *)((char *)m + offset);
+					space -= sizeof(ATTR_TYPES);
+					continue;
+				}
+				if (is_fsck && vol->attrdef &&
+						!ntfs_attr_find_in_attrdef(vol, a->type)) {
+					pctx.a = a;
+					fsck_err_found();
+					if (ntfs_fix_problem(vol, PR_ATTR_TYPE_UNKNOWN,
+								&pctx)) {
+						u32 tail = vol->mft_record_size -
+							offset - alen;
+
+						memmove(a, (u8 *)a + alen, tail);
+						memset((u8 *)a + tail, 0, alen);
+						if (biu >= offset + alen)
+							biu -= alen;
+						m->bytes_in_use = cpu_to_le32(biu);
+						space -= alen;
+						fixed = TRUE;
+						fsck_err_fixed();
+						pctx.a = NULL;
+						continue;
+					}
+					pctx.a = NULL;
+				}
+				if (le16_to_cpu(a->instance) > max_attr_instance)
+					max_attr_instance = le16_to_cpu(a->instance);
+				saw_attr = TRUE;
+				offset += alen;
+				space -= alen;
 				a = (ATTR_RECORD *)((char *)m + offset);
-				space -= sizeof(ATTR_TYPES);
 				continue;
 			}
 

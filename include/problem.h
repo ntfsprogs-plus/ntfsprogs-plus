@@ -126,6 +126,7 @@ typedef enum {
 	PR_OBJID_DUPLICATE,
 	PR_MFT_INSTANCE_DUPLICATE,
 	PR_USNJRNL_RECORD_CORRUPTED,
+	PR_DIR_HARD_LINK,
 } problem_code_t;
 
 typedef struct problem_context {

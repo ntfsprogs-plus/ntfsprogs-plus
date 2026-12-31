@@ -7554,6 +7554,90 @@ static inline int ntfsck_is_directory(FILE_NAME_ATTR *ie_fn)
  * not need to call ntfs_index_next(), cause ictx->entry already point
  * next entry.
  */
+static u64 *dir_first_parent;
+static u64 nr_dir_first_parent;
+
+static void ntfsck_clear_dir_parents(void)
+{
+	free(dir_first_parent);
+	dir_first_parent = NULL;
+	nr_dir_first_parent = 0;
+}
+
+static void ntfsck_set_dir_parent(u64 mft_no, u64 parent)
+{
+	if (mft_no >= nr_dir_first_parent) {
+		u64 n = max(mft_no + 1, nr_dir_first_parent * 2);
+		u64 *tmp = ntfs_realloc(dir_first_parent, n * sizeof(*tmp));
+
+		if (!tmp)
+			return;
+		memset(tmp + nr_dir_first_parent, 0,
+				(n - nr_dir_first_parent) * sizeof(*tmp));
+		dir_first_parent = tmp;
+		nr_dir_first_parent = n;
+	}
+	if (!dir_first_parent[mft_no])
+		dir_first_parent[mft_no] = parent;
+}
+
+static u64 ntfsck_get_dir_parent(u64 mft_no)
+{
+	return mft_no < nr_dir_first_parent ? dir_first_parent[mft_no] : 0;
+}
+
+static BOOL ntfsck_dir_has_name_in(ntfs_inode *ni, u64 parent)
+{
+	ntfs_attr_search_ctx *actx;
+	BOOL found = FALSE;
+
+	actx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!actx)
+		return FALSE;
+	while (!found && !ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0,
+				CASE_SENSITIVE, 0, NULL, 0, actx)) {
+		FILE_NAME_ATTR *fn = (FILE_NAME_ATTR *)((u8 *)actx->attr +
+				le16_to_cpu(actx->attr->value_offset));
+
+		if (!actx->attr->non_resident &&
+				MREF_LE(fn->parent_directory) == parent)
+			found = TRUE;
+	}
+	ntfs_attr_put_search_ctx(actx);
+	return found;
+}
+
+static BOOL ntfsck_break_dir_hard_link(ntfs_inode *ni, FILE_NAME_ATTR *ie_fn,
+		ntfs_index_context *ictx)
+{
+	ntfs_attr_search_ctx *actx;
+	problem_context_t pctx = {0, };
+	BOOL broken = FALSE;
+
+	if (MREF_LE(ie_fn->parent_directory) != ictx->ni->mft_no ||
+			!ntfsck_dir_has_name_in(ni, ictx->ni->mft_no) ||
+			!ntfsck_dir_has_name_in(ni,
+				ntfsck_get_dir_parent(ni->mft_no)))
+		return FALSE;
+
+	ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, ictx, ni->mrec, NULL,
+			ie_fn);
+	fsck_err_found();
+	if (!ntfs_fix_problem(ni->vol, PR_DIR_HARD_LINK, &pctx))
+		return FALSE;
+
+	actx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!actx)
+		return FALSE;
+	if (ntfsck_find_file_name_attr(ni, ie_fn, actx) &&
+			!ntfsck_remove_filename(ni, actx)) {
+		broken = TRUE;
+		fsck_err_fixed();
+	}
+	ntfs_attr_put_search_ctx(actx);
+	return broken;
+}
+
 static int ntfsck_check_index(ntfs_volume *vol, INDEX_ENTRY *ie,
 		ntfs_index_context *ictx)
 {
@@ -7591,6 +7675,18 @@ static int ntfsck_check_index(ntfs_volume *vol, INDEX_ENTRY *ie,
 		 */
 		if (ntfs_fsck_mftbmp_get(vol, ni->mft_no)) {
 			is_mft_checked = TRUE;
+
+			if ((ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) &&
+					!fn_parent_seqno_repair_apply_pass &&
+					!fn_size_repair_apply_pass &&
+					!index_reserved_repair_apply_pass &&
+					ntfsck_get_dir_parent(ni->mft_no) &&
+					ntfsck_get_dir_parent(ni->mft_no) !=
+					ictx->ni->mft_no &&
+					ntfsck_break_dir_hard_link(ni, ie_fn, ictx)) {
+				ntfsck_close_inode(ni);
+				goto remove_index;
+			}
 
 			/* Check every index entry, including additional hard links. */
 			if (ntfsck_check_parent_mft_record(ictx->ni, ni, ie, ictx)) {
@@ -7687,6 +7783,7 @@ static int ntfsck_check_index(ntfs_volume *vol, INDEX_ENTRY *ie,
 
 			dir->mft_no = ni->mft_no;
 			dir->system = lenient;
+			ntfsck_set_dir_parent(ni->mft_no, ictx->ni->mft_no);
 			ntfsck_close_inode(ni);
 			ntfs_list_add_tail(&dir->list, &ntfs_dirs_list);
 		} else {
@@ -13130,6 +13227,7 @@ static int ntfsck_run_repair_passes(ntfs_volume *vol, BOOL *orphan_changed)
 	orphan_recovery_changed = FALSE;
 	ntfsck_clear_orphan_list();
 	orphan_cnt = 0;
+	ntfsck_clear_dir_parents();
 	ntfsck_clear_objid_notes();
 	corrupt_nonresident_runlists = 0;
 	preserve_existing_allocations = FALSE;

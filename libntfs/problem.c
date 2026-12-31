@@ -364,6 +364,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_USNJRNL_RECORD_CORRUPTED,
 		"$UsnJrnl $J has a corrupt change record at offset @Id. Clear the rest of its page",
 	},
+	{ PR_DIR_HARD_LINK,
+		"Inode(@In): directory is linked from a second parent directory. Break that link",
+	},
 	{ 0, },
 };
 

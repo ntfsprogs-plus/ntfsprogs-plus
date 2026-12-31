@@ -517,6 +517,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_LOGFILE_TOO_SMALL,
 		"$LogFile is smaller than Windows requires. Adjust its size",
 	},
+	{ PR_FN_PARENT_MISSING,
+		"Inode(@In): a $FILE_NAME points to a directory that does not exist. Remove it",
+	},
 	{ 0, },
 };
 

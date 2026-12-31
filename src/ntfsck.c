@@ -11019,6 +11019,7 @@ out:
  * directory walk proves INDEX_ENTRY -> MFT/$FILE_NAME.
  */
 static void ntfsck_fn_drop_identical_names(ntfs_inode *ni);
+static int ntfsck_fn_drop(ntfs_inode *ni, FILE_NAME_ATTR *fn);
 
 static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 {
@@ -11032,9 +11033,10 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 	for (mft_no = FILE_first_user; mft_no < nr_mft_records; mft_no++) {
 		ntfs_inode *ni;
 		ntfs_attr_search_ctx *ctx;
+		FILE_NAME_ATTR *bad[8];
 		u16 verified_links = 0;
 		u16 names = 0;
-		int walk_ret;
+		int walk_ret, nbad = 0, i;
 		BOOL complete = TRUE;
 
 		if (check_mftrec_in_use(vol, mft_no, 0) <= 0)
@@ -11066,8 +11068,8 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 			u64 parent_no;
 			u16 parent_seq;
 			u32 fn_len;
-			int ret = STATUS_ERROR;
-			BOOL linked = FALSE;
+			int ret = STATUS_ERROR, stale = STATUS_ERROR;
+			BOOL linked = FALSE, parent_ok;
 			problem_context_t pctx = {0, };
 
 			fn = (FILE_NAME_ATTR *)((u8 *)ctx->attr +
@@ -11086,11 +11088,17 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 
 			if (parent_no < (u64)nr_mft_records && parent_no != ni->mft_no)
 				parent_ni = ntfsck_open_inode(vol, parent_no);
-			if (parent_ni && (parent_ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) &&
-					parent_seq && parent_seq ==
-					le16_to_cpu(parent_ni->mrec->sequence_number))
+			parent_ok = parent_ni &&
+				(parent_ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) &&
+				parent_seq && parent_seq ==
+				le16_to_cpu(parent_ni->mrec->sequence_number);
+			if (parent_ok)
 				ret = ntfsck_verify_file_name_index(parent_ni, ni,
 						fn_copy);
+			else if (parent_ni && (parent_ni->mrec->flags &
+						MFT_RECORD_IS_DIRECTORY))
+				stale = ntfsck_verify_file_name_index(parent_ni,
+						ni, fn_copy);
 
 			if (ret == STATUS_OK) {
 				linked = TRUE;
@@ -11113,6 +11121,15 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 				if (parent_ni &&
 						ntfs_fsck_mftbmp_get(vol, parent_ni->mft_no))
 					ntfsck_set_mft_record_bitmap(ni, FALSE);
+			} else if (nbad < 8 && !parent_ok && (parent_ni ?
+					!(parent_ni->mrec->flags &
+						MFT_RECORD_IS_DIRECTORY) ||
+					stale == STATUS_NOT_FOUND :
+					parent_no >= (u64)nr_mft_records ||
+					parent_no == ni->mft_no ||
+					!check_mftrec_in_use(vol, parent_no, 0))) {
+				bad[nbad++] = fn_copy;
+				fn_copy = NULL;
 			} else {
 				complete = FALSE;
 			}
@@ -11121,9 +11138,31 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 				ntfsck_close_inode(parent_ni);
 			free(fn_copy);
 		}
-
 		if (walk_ret && errno != ENOENT)
 			complete = FALSE;
+		ntfs_attr_put_search_ctx(ctx);
+
+		for (i = 0; i < nbad; i++) {
+			problem_context_t pctx = {0, };
+
+			pctx.ni = ni;
+			pctx.fn = bad[i];
+			if (!verified_links) {
+				complete = FALSE;
+			} else {
+				fsck_err_found();
+				if (ntfs_fix_problem(vol, PR_FN_PARENT_MISSING,
+							&pctx) &&
+						!ntfsck_fn_drop(ni, bad[i])) {
+					names--;
+					fsck_err_fixed();
+				} else {
+					complete = FALSE;
+				}
+			}
+			free(bad[i]);
+		}
+
 		if (complete && names &&
 				verified_links != le16_to_cpu(ni->mrec->link_count)) {
 			problem_context_t pctx = {0, };
@@ -11139,7 +11178,6 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 			}
 		}
 
-		ntfs_attr_put_search_ctx(ctx);
 		ntfsck_close_inode(ni);
 	}
 }

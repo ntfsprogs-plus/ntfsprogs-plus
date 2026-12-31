@@ -1144,6 +1144,44 @@ class RepairTests(unittest.TestCase):
         self.check_result(command("ntfsck", "-a", self.image), 0)
         self.assertEqual(Image(self.image).stream(10), bytes(table))
 
+    def test_attrdef_bad_length_is_repaired(self):
+        fixture = Image(self.image)
+        record = fixture.record(4)
+        offset = fixture.attr(record)
+        size = u64(record, offset + 48)
+        self.assertEqual(size, 0xa00)
+        struct.pack_into("<QQ", record, offset + 48, size + 0x10, size + 0x10)
+        fixture.write_record(4, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual(Image(self.image).stream(4), Image(self.pristine).stream(4))
+        self.check_only(0)
+
+    def test_attrdef_bad_content_is_repaired(self):
+        pristine = Image(self.pristine).stream(4)
+        damages = {
+            "short_max": lambda t: struct.pack_into("<q", t, 2 * 0xa0 + 0x98, 0x100),
+            "name": lambda t: struct.pack_into("<H", t, 3 * 0xa0 + 2, ord("X")),
+            "unknown_type": lambda t: struct.pack_into("<I", t, 13 * 0xa0 + 0x80, 0xf0),
+            "no_terminator": lambda t: t.__setitem__(slice(15 * 0xa0, 16 * 0xa0),
+                                                     t[14 * 0xa0:15 * 0xa0]),
+        }
+        for name, damage in damages.items():
+            with self.subTest(damage=name):
+                shutil.copyfile(self.pristine, self.image)
+                table = bytearray(pristine)
+                damage(table)
+                if name == "no_terminator":
+                    struct.pack_into("<I", table, 15 * 0xa0 + 0x80, 0x110)
+                fixture = Image(self.image)
+                record = fixture.record(4)
+                fixture.write_stream(fixture.runs(record, fixture.attr(record)),
+                                     0, table)
+                self.check_only(4)
+                self.check_result(command("ntfsck", "-a", self.image), 1)
+                self.assertEqual(Image(self.image).stream(4), pristine)
+                self.check_only(0)
+
     def test_undocumented_si_flag_is_repaired(self):
         # 0x200000 is not a documented attribute and lies between documented
         # ones: it is still reported, and -a clears that bit alone.

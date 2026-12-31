@@ -425,6 +425,27 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"instance payload")
         self.check_only(0)
 
+    def test_undefined_security_id_is_replaced(self):
+        fixture, number = self.add_file("secid.bin", b"secid")
+        record = fixture.record(number)
+        si = fixture.attr(record, 0x10)
+        length, value_length = u32(record, si + 4), u32(record, si + 16)
+        self.assertEqual(value_length, 48)
+        used = u32(record, 24)
+        end = si + length
+        record[end + 24:used + 24] = record[end:used]
+        value = si + u16(record, si + 20)
+        record[value + 48:value + 72] = struct.pack("<IIQQ", 0, 0x9999, 0, 0)
+        struct.pack_into("<I", record, si + 4, length + 24)
+        struct.pack_into("<I", record, si + 16, 72)
+        struct.pack_into("<I", record, 24, used + 24)
+        fixture.write_record(number, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        record = Image(self.image).record(number)
+        self.assertEqual(u32(record, value + 52), 0x100)
+        self.check_only(0)
+
     def test_primary_boot_jump_is_recovered_from_backup(self):
         fixture = Image(self.image)
         fixture.write(0, bytes(3))

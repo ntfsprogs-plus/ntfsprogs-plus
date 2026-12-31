@@ -178,6 +178,7 @@ typedef enum {
 	PR_FN_NAME_CTRL_REMOVE,
 	PR_FN_NAME_CTRL_RENAME,
 	PR_INDEX_ROOT_STRAY,
+	PR_EXTEND_MISSING,
 } problem_code_t;
 
 typedef struct problem_context {

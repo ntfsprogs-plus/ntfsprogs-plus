@@ -529,6 +529,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_INDEX_ROOT_STRAY,
 		"Inode(@In): has an index root not named $I30. Remove it",
 	},
+	{ PR_EXTEND_MISSING,
+		"$Extend is missing. Recreate it",
+	},
 	{ 0, },
 };
 

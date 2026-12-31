@@ -2488,8 +2488,9 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 						goto io_error_exit;
 					}
 					fsck_err_fixed();
-				} else
+				} else if (!NVolFsNoRepair(vol)) {
 					goto io_error_exit;
+				}
 				continue;
 			}
 

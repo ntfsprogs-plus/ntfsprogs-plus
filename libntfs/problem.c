@@ -323,6 +323,9 @@ static struct ntfs_problem problem_table[] = {
 		"Inode(@In): hard link count differs from verified directory links(@Sd). Fix it.",
 		PR_PREEN_NOMSG,
 	},
+	{ PR_BOOT_FILE_CLUSTER_ZERO_MISSING,
+		"$Boot $DATA does not map the boot sectors at cluster 0. Rebuild it",
+	},
 	{ 0, },
 };
 

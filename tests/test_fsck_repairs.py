@@ -346,6 +346,35 @@ class RepairTests(unittest.TestCase):
                 self.check_result(command("ntfsck", "-a", self.image), 0)
                 self.assertEqual(self.image.stat().st_size, size)
 
+    def test_boot_file_must_map_cluster_zero(self):
+        for damage in ("moved", "resident"):
+            with self.subTest(damage=damage):
+                shutil.copyfile(self.pristine, self.image)
+                fixture = Image(self.image)
+                boot = fixture.read(0, 8192)
+                record = fixture.record(7)
+                offset = fixture.attr(record)
+                if damage == "moved":
+                    pairs = offset + u16(record, offset + 32)
+                    record[pairs:pairs + 8] = bytes.fromhex("2102003000000000")
+                else:
+                    record[offset + 8] = 0
+                    struct.pack_into("<IHBB", record, offset + 16, 0, 24, 0, 0)
+                fixture.write_record(7, record)
+                self.check_only(4)
+                self.check_result(command("ntfsck", "-a", self.image), 1)
+                repaired = Image(self.image)
+                record = repaired.record(7)
+                offset = repaired.attr(record)
+                clusters = max(1, 8192 // repaired.cluster_size)
+                self.assertEqual(repaired.runs(record, offset, True),
+                                 [(0, 0, clusters)])
+                self.assertEqual(u64(record, offset + 48), 8192)
+                for cluster in range(clusters):
+                    self.assertTrue(self.bitmap_cluster_used(repaired, cluster))
+                self.assertEqual(repaired.read(0, 8192), boot)
+                self.check_only(0)
+
     def test_primary_boot_jump_is_recovered_from_backup(self):
         fixture = Image(self.image)
         fixture.write(0, bytes(3))

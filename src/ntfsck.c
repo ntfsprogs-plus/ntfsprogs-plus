@@ -9779,6 +9779,121 @@ static void ntfsck_check_upcase(ntfs_volume *vol)
 	ntfs_inode_close(ni);
 }
 
+static BOOL ntfsck_boot_runs_overlap(runlist_element *rl, s64 boot_clusters)
+{
+	for (; rl && rl->length; rl++) {
+		if (rl->lcn >= 0 && rl->lcn < boot_clusters)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static int ntfsck_rebuild_boot_data(ntfs_inode *ni, s64 boot_clusters)
+{
+	ntfs_volume *vol = ni->vol;
+	ntfs_attr_search_ctx *ctx;
+	runlist_element *rl;
+	ntfs_attr *na;
+	s64 data_size = min(8192, boot_clusters << vol->cluster_size_bits);
+	int ret = STATUS_ERROR;
+
+	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+	if (na && !NAttrNonResident(na)) {
+		int err = ntfs_attr_rm(na);
+
+		ntfs_attr_close(na);
+		if (err)
+			return STATUS_ERROR;
+		na = NULL;
+	}
+	if (!na) {
+		if (ntfs_non_resident_attr_record_add(ni, AT_DATA, AT_UNNAMED,
+					0, 0, 8, const_cpu_to_le16(0)) < 0)
+			return STATUS_ERROR;
+		na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+		if (!na)
+			return STATUS_ERROR;
+	}
+
+	rl = ntfs_calloc(2 * sizeof(runlist_element));
+	if (!rl)
+		goto out;
+	rl[0].vcn = 0;
+	rl[0].lcn = 0;
+	rl[0].length = boot_clusters;
+	rl[1].vcn = boot_clusters;
+	rl[1].lcn = LCN_ENOENT;
+	rl[1].length = 0;
+	free(na->rl);
+	na->rl = rl;
+	NAttrSetRunlistDirty(na);
+	na->allocated_size = boot_clusters << vol->cluster_size_bits;
+	na->data_size = data_size;
+	na->initialized_size = data_size;
+	if (ntfs_attr_update_mapping_pairs(na, 0))
+		goto out;
+
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		goto out;
+	if (!ntfs_attr_lookup(AT_DATA, AT_UNNAMED, 0, CASE_SENSITIVE, 0,
+				NULL, 0, ctx) && ctx->attr->non_resident) {
+		ctx->attr->allocated_size = cpu_to_sle64(na->allocated_size);
+		ctx->attr->data_size = cpu_to_sle64(data_size);
+		ctx->attr->initialized_size = cpu_to_sle64(data_size);
+		ntfs_inode_mark_dirty(ctx->ntfs_ino);
+		ret = STATUS_OK;
+	}
+	ntfs_attr_put_search_ctx(ctx);
+out:
+	ntfs_attr_close(na);
+	return ret;
+}
+
+static void ntfsck_check_boot_file(ntfs_volume *vol)
+{
+	ntfs_inode *ni;
+	ntfs_attr *na;
+	s64 boot_clusters;
+	BOOL valid = FALSE;
+	BOOL overlap = FALSE;
+	problem_context_t pctx = {0, };
+
+	boot_clusters = (8192 + vol->cluster_size - 1) >> vol->cluster_size_bits;
+
+	ni = ntfsck_open_inode(vol, FILE_Boot);
+	if (!ni) {
+		ntfs_fsck_set_lcnbmp_range(vol, 0, boot_clusters, 1);
+		return;
+	}
+
+	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+	if (na && NAttrNonResident(na) && !ntfs_attr_map_whole_runlist(na) &&
+			na->rl) {
+		valid = na->rl[0].vcn == 0 && na->rl[0].lcn == 0 &&
+			na->rl[0].length >= boot_clusters;
+		overlap = ntfsck_boot_runs_overlap(na->rl, boot_clusters);
+	}
+	if (na)
+		ntfs_attr_close(na);
+
+	if (valid)
+		goto out;
+
+	ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, ni->mrec, NULL, NULL);
+	fsck_err_found();
+	if (ntfs_fix_problem(vol, PR_BOOT_FILE_CLUSTER_ZERO_MISSING, &pctx) &&
+			!ntfsck_rebuild_boot_data(ni, boot_clusters)) {
+		fsck_err_fixed();
+		goto out;
+	}
+
+	if (!overlap)
+		ntfs_fsck_set_lcnbmp_range(vol, 0, boot_clusters, 1);
+out:
+	ntfsck_close_inode(ni);
+}
+
 /*
  * The number of mft records $MFTMirr mirrors, as ntfs_boot_sector_parse()
  * derives it from the volume geometry. vol->mftmirr_size cannot be used: when
@@ -12226,6 +12341,7 @@ static int ntfsck_run_repair_passes(ntfs_volume *vol, BOOL *orphan_changed)
 	 * frees those records and clusters before the bitmaps are built from them.
 	 */
 	ntfsck_empty_deleted_dir(vol);
+	ntfsck_check_boot_file(vol);
 
 	/* pass 1 */
 	ntfsck_scan_mft_records(vol);

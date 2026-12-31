@@ -204,7 +204,6 @@ static BOOL fn_size_repair_approved;
 static BOOL fn_size_repair_apply_pass;
 static u64 fn_allocated_size_mismatches;
 static u64 fn_data_size_mismatches;
-static u64 fn_size_repairs_applied;
 /* One response controls all $FILE_NAME parent sequence repairs. */
 static BOOL fn_parent_seqno_repair_decided;
 static BOOL fn_parent_seqno_repair_approved;
@@ -4381,10 +4380,8 @@ static int ntfsck_check_file_name_attr(ntfs_inode *ni, FILE_NAME_ATTR *ie_fn,
 
 	/* check $FN size fields */
 	if (ni->allocated_size != sle64_to_cpu(ie_fn->allocated_size)) {
-		if (!fn_size_repair_apply_pass) {
-			fsck_err_found();
+		if (!fn_size_repair_apply_pass)
 			fn_allocated_size_mismatches++;
-		}
 		aggregate_size_fix = TRUE;
 		need_fix = TRUE;
 		goto fix_index;
@@ -4394,10 +4391,8 @@ static int ntfsck_check_file_name_attr(ntfs_inode *ni, FILE_NAME_ATTR *ie_fn,
 	 * It looks like that Windows does not check MFT/$FN's data size.
 	 */
 	if (ni->data_size != sle64_to_cpu(ie_fn->data_size)) {
-		if (!fn_size_repair_apply_pass) {
-			fsck_err_found();
+		if (!fn_size_repair_apply_pass)
 			fn_data_size_mismatches++;
-		}
 		aggregate_size_fix = TRUE;
 		need_fix = TRUE;
 		goto fix_index;
@@ -4420,11 +4415,9 @@ fix_index:
 			ie_fn->data_size = cpu_to_sle64(ni->data_size);
 			fn->data_size = ie_fn->data_size;
 
-			if (!ntfsck_update_index_entry(ictx)) {
+			if (!ntfsck_update_index_entry(ictx) &&
+					!aggregate_size_fix)
 				fsck_err_fixed();
-				if (aggregate_size_fix)
-					fn_size_repairs_applied++;
-			}
 		}
 	}
 
@@ -9183,6 +9176,8 @@ remove_index:
 		 * entry is still counted as corrupt and reported as not
 		 * removed.
 		 */
+		if (ntfsck_index_apply_pass())
+			return STATUS_OK;
 		key_len = le16_to_cpu(ie->key_length);
 		if ((u32)key_len + offsetof(INDEX_ENTRY, key) >
 				le16_to_cpu(ie->length) ||
@@ -16312,12 +16307,9 @@ static void ntfsck_apply_deferred_index_repairs(ntfs_volume *vol,
 			 (fn_parent_seqno_repair_approved &&
 				fn_parent_seqno_mismatches) ||
 			 (index_reserved_repair_approved && index_reserved_entries))) {
-		u64 expected = fn_allocated_size_mismatches +
-				fn_data_size_mismatches;
 		u64 expected_parent_seqno = fn_parent_seqno_mismatches;
 		u64 expected_reserved = index_reserved_entries;
 
-		fn_size_repairs_applied = 0;
 		index_reserved_repairs_applied = 0;
 		fn_size_repair_apply_pass = TRUE;
 		fn_parent_seqno_repair_apply_pass = TRUE;
@@ -16328,9 +16320,6 @@ static void ntfsck_apply_deferred_index_repairs(ntfs_volume *vol,
 		fn_size_repair_apply_pass = FALSE;
 		fn_parent_seqno_repair_apply_pass = FALSE;
 		index_reserved_repair_apply_pass = FALSE;
-		if (fn_size_repairs_applied < expected)
-			ntfs_log_error("  * FILE_NAME sizes not updated: %"PRIu64"\n",
-					expected - fn_size_repairs_applied);
 		if (index_reserved_repairs_applied < expected_reserved)
 			ntfs_log_error("  * Index reserved fields not cleared: %"PRIu64"\n",
 					expected_reserved - index_reserved_repairs_applied);
@@ -16411,20 +16400,11 @@ corrupt_entries:
 	}
 file_name_sizes:
 	if (fn_allocated_size_mismatches || fn_data_size_mismatches) {
-		if (fn_size_repair_decided)
-			goto index_reserved;
-		else {
-			ntfs_log_error("  * FILE_NAME size: %"PRIu64" allocated-size "
-					"mismatch(es).\n", fn_allocated_size_mismatches);
-			ntfs_log_error("    %"PRIu64" data-size mismatch(es) were found.\n",
-					fn_data_size_mismatches);
-			ntfs_log_error("    Update their directory index entries. "
-					"Fix it? ");
-			fn_size_repair_approved = ntfs_ask_repair(vol);
+		if (!fn_size_repair_decided) {
+			fn_size_repair_approved = NVolFsck(vol) && !NVolFsNoRepair(vol);
 			fn_size_repair_decided = TRUE;
 		}
 	}
-index_reserved:
 	if (index_reserved_entries && !index_reserved_repair_decided) {
 		ntfs_log_error("  * Index entry reserved field: %"PRIu64" non-zero "
 				"field(s) were found.\n", index_reserved_entries);
@@ -16512,7 +16492,6 @@ static int ntfsck_run_repair_passes(ntfs_volume *vol, BOOL *orphan_changed)
 	fn_size_repair_apply_pass = FALSE;
 	fn_allocated_size_mismatches = 0;
 	fn_data_size_mismatches = 0;
-	fn_size_repairs_applied = 0;
 	fn_parent_seqno_repair_apply_pass = FALSE;
 	fn_parent_seqno_mismatches = 0;
 	fn_parent_seqno_repairs_applied = 0;

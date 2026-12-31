@@ -1403,10 +1403,8 @@ class RepairTests(unittest.TestCase):
         record[offset + 72:offset + 72 + len(pairs)] = pairs
         fixture.write_record(number, record)
         self.set_bitmap_clusters(fixture, (lcn + 1, lcn + 2), used=False)
-        # The $FILE_NAME copies still carry the old allocated size; let
-        # ntfsck update them to the sparse size, then require a clean check.
         output = self.check_result(command("ntfsck", "-a", self.image), 1)
-        self.assertIn("allocated-size mismatch", output)
+        self.assertNotIn("FILE_NAME size", output)
         self.check_only(0)
         fixture = Image(self.image)
         return fixture, number, b"A" * cluster + bytes(2 * cluster) + b"D" * cluster

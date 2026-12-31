@@ -2212,6 +2212,10 @@ class JournalTests(unittest.TestCase):
         self.assert_names_repaired([("d", "SAME.TXT", 1), ("d", "SAME.TXU", 2, "SAME.TXT")],
                                    [("d", "SAME.TXT", 3)], "are identical")
 
+    def test_third_identical_entry_is_a_duplicate(self):
+        self.assert_names_repaired([("d", "SAME.TXT", 1), ("d", "SAME.TXU", 2, "SAME.TXT"),
+                                    ("d", "SAME.TXV", 1, "SAME.TXT")],
+                                   [("d", "SAME.TXT", 3)], "two entries with the same key")
     def test_identical_names_with_one_index_entry_are_merged(self):
         for kept in ("win32", "dos"):
             with self.subTest(kept=kept):

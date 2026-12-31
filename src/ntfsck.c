@@ -9066,6 +9066,7 @@ struct ntfsck_order_walk {
 	u8 *prev_key;
 	u16 prev_key_len;
 	le64 prev_file;
+	BOOL prev_twin;
 	u8 *visited;	/* index blocks already descended into */
 	u64 max_ib_bits;
 	int depth;
@@ -9144,9 +9145,16 @@ static int ntfsck_check_entries_order(struct ntfsck_order_walk *ow,
 
 			if (cmp > 0)
 				return STATUS_ERROR;
-			if (!cmp && ntfsck_ie_win32_dos_twins(ow->cr, ow->prev_file,
-					(FILE_NAME_ATTR *)ow->prev_key, ie))
+			if (cmp) {
+				ow->prev_twin = FALSE;
+			} else if (!ow->prev_twin &&
+					ntfsck_ie_win32_dos_twins(ow->cr,
+						ow->prev_file,
+						(FILE_NAME_ATTR *)ow->prev_key,
+						ie)) {
+				ow->prev_twin = TRUE;
 				cmp = 1;
+			}
 			if (!cmp && !ow->collect_dups)
 				return NTFSCK_ORDER_DUPLICATE;
 			if (!cmp) {

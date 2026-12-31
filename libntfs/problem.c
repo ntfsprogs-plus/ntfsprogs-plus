@@ -510,6 +510,10 @@ static struct ntfs_problem problem_table[] = {
 		"$LogFile uses version 2.0, which Linux drivers cannot read. Reset it",
 		PR_PREEN_NOMSG,
 	},
+	{ PR_MFT_BITMAP_PADDING,
+		"$MFT/$BITMAP has bits set past the last MFT record. Clear them",
+		PR_PREEN_NOMSG,
+	},
 	{ 0, },
 };
 

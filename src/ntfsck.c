@@ -498,6 +498,7 @@ static int ntfsck_check_inode_non_resident(ntfs_inode *ni, int set_bit);
 static void ntfsck_check_mft_records(ntfs_volume *vol);
 static int ntfsck_check_mft_record_unused(ntfs_volume *vol, s64 mft_num);
 static void ntfsck_clear_freed_record_flags(ntfs_volume *vol);
+static void ntfsck_clear_mft_bitmap_padding(ntfs_volume *vol);
 static void ntfsck_delete_orphaned_mft(ntfs_volume *vol, u64 mft_no);
 static int ntfsck_update_runlist(ntfs_attr *na, s64 new_size, ntfs_attr_search_ctx *actx);
 static int ntfsck_check_attr_runlist(ntfs_attr *na, struct rl_size *rls,
@@ -15058,8 +15059,51 @@ static int ntfsck_check_orphaned_mft(ntfs_volume *vol)
 		return STATUS_ERROR;
 	if (repair_bitmaps)
 		ntfsck_clear_freed_record_flags(vol);
+	ntfsck_clear_mft_bitmap_padding(vol);
 
 	return ret;
+}
+
+static void ntfsck_clear_mft_bitmap_padding(ntfs_volume *vol)
+{
+	problem_context_t pctx = {0, };
+	s64 nr = ntfsck_mft_reachable_records(vol);
+	s64 first = nr >> 3, size = vol->mftbmp_na->data_size, i;
+	u8 *buf;
+	BOOL set = FALSE;
+
+	if (first >= size)
+		return;
+	buf = ntfs_malloc(size - first);
+	if (!buf)
+		return;
+	if (ntfs_attr_pread(vol->mftbmp_na, first, size - first, buf) !=
+			size - first)
+		goto out;
+	if (nr & 7) {
+		u8 keep = (1 << (nr & 7)) - 1;
+
+		if (buf[0] & ~keep)
+			set = TRUE;
+		buf[0] &= keep;
+		i = 1;
+	} else {
+		i = 0;
+	}
+	for (; i < size - first; i++) {
+		if (buf[i])
+			set = TRUE;
+		buf[i] = 0;
+	}
+	if (!set)
+		goto out;
+	fsck_err_found();
+	if (ntfs_fix_problem(vol, PR_MFT_BITMAP_PADDING, &pctx) &&
+			ntfs_attr_pwrite(vol->mftbmp_na, first, size - first, buf) ==
+			size - first)
+		fsck_err_fixed();
+out:
+	free(buf);
 }
 
 static int _ntfsck_check_backup_boot(ntfs_volume *vol, s64 sector, u8 *buf)

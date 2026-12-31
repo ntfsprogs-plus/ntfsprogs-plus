@@ -1250,6 +1250,25 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(result.stdout, payload)
         self.check_only(0)
 
+    def test_mft_bitmap_padding_is_cleared(self):
+        fixture = Image(self.image)
+        records = fixture.mft_size // fixture.record_size
+        record = fixture.record(0)
+        offset = fixture.attr(record, 0xb0)
+        runs = fixture.runs(record, offset)
+        size = u64(record, offset + 48)
+        bitmap = bytearray(fixture.read_stream(runs, 0, size))
+        self.assertLess(records, size * 8)
+        for bit in range(records, size * 8):
+            bitmap[bit // 8] |= 1 << (bit % 8)
+        fixture.write_stream(runs, 0, bytes(bitmap))
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        bitmap = Image(self.image).read_stream(runs, 0, size)
+        self.assertEqual([bit for bit in range(records, size * 8)
+                          if bitmap[bit // 8] & (1 << (bit % 8))], [])
+        self.check_only(0)
+
     def test_in_use_record_with_clear_mft_bitmap_bit_is_kept(self):
         payload = bytes(range(256)) * 64
         fixture, number = self.add_file("payload.bin", payload)

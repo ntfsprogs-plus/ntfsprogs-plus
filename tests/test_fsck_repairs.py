@@ -1635,7 +1635,7 @@ class RepairTests(unittest.TestCase):
         return fixture.runs(record, fixture.attr(record, 0x80, "$SDS"))
 
     def test_secure_wrong_entry_offset(self):
-        for case in ("backup", "descriptor", "drop"):
+        for case in ("backup", "descriptor", "backup-offset", "drop"):
             with self.subTest(case=case):
                 shutil.copyfile(self.pristine, self.image)
                 sii = self.secure_values("$SII")
@@ -1646,10 +1646,12 @@ class RepairTests(unittest.TestCase):
                 struct.pack_into("<Q", bad, 8, 0x90)
                 fixture.write_stream(runs, 0x80, bad)
                 if case != "backup":
-                    if case == "drop":
+                    fixture.write_stream(runs, 0x40080, bad)
+                    if case != "descriptor":
                         bad[0x7b] ^= 1
                         fixture.write_stream(runs, 0x80, bad)
-                    fixture.write_stream(runs, 0x40080, bad)
+                    if case == "drop":
+                        fixture.write_stream(runs, 0x40080, bad)
                 self.check_only(4)
                 output = self.check_result(command("ntfsck", "-a", self.image), 1)
                 self.assertIn("security_id 0x101 at offset 0x80 stores offset 0x90", output)

@@ -3787,34 +3787,47 @@ static int ntfsck_check_mft_record_unused(ntfs_volume *vol, s64 mft_num)
 	u16 seq_no;
 	s64 pos = mft_num * vol->mft_record_size;
 	s64 count = vol->sector_size;
+	MFT_RECORD *m = mrec_temp_buf;
+	int ret = STATUS_ERROR;
 
-	if (ntfs_attr_pread(vol->mft_na, pos, count, mrec_temp_buf) != count) {
+	if (!m) {
+		m = ntfs_malloc(count);
+		if (!m)
+			return STATUS_ERROR;
+	}
+
+	if (ntfs_attr_pread(vol->mft_na, pos, count, m) != count) {
 		ntfs_log_perror("Couldn't read $MFT record %lld",
 				(long long)mft_num);
-		return STATUS_ERROR;
+		goto out;
 	}
 
-	if (!ntfs_is_file_record(mrec_temp_buf->magic) ||
-			!(mrec_temp_buf->flags & MFT_RECORD_IN_USE)) {
+	if (!ntfs_is_file_record(m->magic) ||
+			!(m->flags & MFT_RECORD_IN_USE)) {
 		ntfs_log_verbose("Record(%"PRId64") unused. Skipping.\n",
 				mft_num);
-		return STATUS_OK;
+		ret = STATUS_OK;
+		goto out;
 	}
 
-	mrec_temp_buf->flags &= ~MFT_RECORD_IN_USE;
-	seq_no = le16_to_cpu(mrec_temp_buf->sequence_number);
+	m->flags &= ~MFT_RECORD_IN_USE;
+	seq_no = le16_to_cpu(m->sequence_number);
 	if (seq_no == 0xffff)
 		seq_no = 1;
 	else if (seq_no)
 		seq_no++;
-	mrec_temp_buf->sequence_number = cpu_to_le16(seq_no);
-	if (ntfs_attr_pwrite(vol->mft_na, pos, count, mrec_temp_buf) != count) {
+	m->sequence_number = cpu_to_le16(seq_no);
+	if (ntfs_attr_pwrite(vol->mft_na, pos, count, m) != count) {
 		ntfs_log_error("Failed to write mft record(%"PRId64")\n",
 				mft_num);
-		return STATUS_ERROR;
+		goto out;
 	}
 	vol->fsck_mft_not_in_use_flag_fix_count++;
-	return STATUS_OK;
+	ret = STATUS_OK;
+out:
+	if (m != mrec_temp_buf)
+		free(m);
+	return ret;
 }
 
 static void ntfsck_clear_unopenable_mft_list(void)

@@ -445,8 +445,7 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"instance payload")
         self.check_only(0)
 
-    def test_undefined_security_id_is_replaced(self):
-        fixture, number = self.add_file("secid.bin", b"secid")
+    def plant_security_id(self, fixture, number, security_id):
         record = fixture.record(number)
         si = fixture.attr(record, 0x10)
         length, value_length = u32(record, si + 4), u32(record, si + 16)
@@ -455,11 +454,16 @@ class RepairTests(unittest.TestCase):
         end = si + length
         record[end + 24:used + 24] = record[end:used]
         value = si + u16(record, si + 20)
-        record[value + 48:value + 72] = struct.pack("<IIQQ", 0, 0x9999, 0, 0)
+        record[value + 48:value + 72] = struct.pack("<IIQQ", 0, security_id, 0, 0)
         struct.pack_into("<I", record, si + 4, length + 24)
         struct.pack_into("<I", record, si + 16, 72)
         struct.pack_into("<I", record, 24, used + 24)
         fixture.write_record(number, record)
+        return value
+
+    def test_undefined_security_id_is_replaced(self):
+        fixture, number = self.add_file("secid.bin", b"secid")
+        value = self.plant_security_id(fixture, number, 0x9999)
         self.check_only(4)
         self.check_result(command("ntfsck", "-a", self.image), 1)
         record = Image(self.image).record(number)
@@ -1460,6 +1464,45 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(self.secure_values("$SDH"), [v for v in sdh if v[1] == 0x100])
         self.check_only(0)
 
+    def test_secure_missing_sds_is_recreated(self):
+        fixture = Image(self.image)
+        runs = self.sds_runs(fixture)
+        default = fixture.read_stream(runs, 0, 0x400fc)
+        record = fixture.record(9)
+        self.resize_fixture_attr(record, fixture.attr(record, 0x80, "$SDS"), 0)
+        fixture.write_record(9, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        fixture = Image(self.image)
+        record = fixture.record(9)
+        offset = fixture.attr(record, 0x80, "$SDS")
+        self.assertEqual(u64(record, offset + 48), 0x400fc)
+        self.assertEqual(fixture.read_stream(fixture.runs(record, offset), 0, 0x400fc),
+                         default)
+        self.assertEqual([v[1] for v in self.secure_values("$SII")], [0x100, 0x101])
+        self.check_only(0)
+
+    def test_secure_missing_sds_fixes_undefined_ids(self):
+        fixture, number = self.add_file("secid.bin", b"secid")
+        value = self.plant_security_id(fixture, number, 0x102)
+        record = fixture.record(9)
+        self.resize_fixture_attr(record, fixture.attr(record, 0x80, "$SDS"), 0)
+        offset = fixture.attr(record, 0x90, "$SII")
+        header = offset + u16(record, offset + 20) + 16
+        end = header + u32(record, header + 4) - 16
+        entry = struct.pack("<HHIHHHHI", 0x14, 0x14, 0, 0x28, 4, 0, 0, 0x102)
+        entry += struct.pack("<IIQI", 0x12345678, 0x102, 0x100, 0x7c)
+        used = u32(record, 24)
+        record[end:used + len(entry)] = entry + record[end:used]
+        for field in (offset + 4, offset + 16, header + 4, header + 8, 24):
+            struct.pack_into("<I", record, field, u32(record, field) + len(entry))
+        fixture.write_record(9, record)
+        self.assertEqual([v[1] for v in self.secure_values("$SII")], [0x100, 0x101, 0x102])
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        self.assertEqual([v[1] for v in self.secure_values("$SII")], [0x100, 0x101])
+        self.assertIn(u32(Image(self.image).record(number), value + 52), (0x100, 0x101))
+        self.check_only(0)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

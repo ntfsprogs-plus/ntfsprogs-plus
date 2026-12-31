@@ -50,6 +50,7 @@
 #include "collate.h"
 #include "fsck.h"
 #include "attrlist.h"
+#include "sd.h"
 
 #define RETURN_FS_NO_ERRORS (0)
 #define RETURN_FS_ERRORS_CORRECTED (1)
@@ -10529,6 +10530,7 @@ static ntfs_inode *ntfsck_get_opened_ni_vol(ntfs_volume *vol, s64 mft_num)
 #define NTFSCK_SDS_ALIGN	16
 /* On-disk $SDS entry header size (before the embedded descriptor). */
 #define NTFSCK_SDS_HDR		((u32)offsetof(SDS_ENTRY, sid))
+#define NTFSCK_SDS_DEFAULT_SIZE	0xfc
 
 /*
  * ntfsck_security_hash - Windows security-descriptor hash.
@@ -11152,6 +11154,33 @@ static int ntfsck_rebuild_secure_sii(ntfs_inode *ni,
 	return ntfs_inode_sync(ni);
 }
 
+static int ntfsck_create_secure_sds(ntfs_inode *ni)
+{
+	s64 size = NTFSCK_SDS_BLOCK + NTFSCK_SDS_DEFAULT_SIZE;
+	ntfs_attr *na;
+	char *buf;
+	int ret = -1;
+
+	buf = ntfs_calloc(size);
+	if (!buf)
+		return -1;
+	init_secure_sds(buf);
+	memcpy(buf + NTFSCK_SDS_BLOCK, buf, NTFSCK_SDS_DEFAULT_SIZE);
+	if (ntfs_attr_add(ni, AT_DATA, STREAM_SDS, 4, NULL, 0))
+		goto out;
+	na = ntfs_attr_open(ni, AT_DATA, STREAM_SDS, 4);
+	if (!na)
+		goto out;
+	if (!ntfs_attr_truncate_solid(na, size) &&
+			ntfs_attr_pwrite(na, 0, size, buf) == size &&
+			!ntfs_inode_sync(ni))
+		ret = 0;
+	ntfs_attr_close(na);
+out:
+	free(buf);
+	return ret;
+}
+
 /*
  * ntfsck_check_secure - deep cross-validation of $Secure ($SDS).
  *
@@ -11183,6 +11212,18 @@ static void ntfsck_check_secure(ntfs_inode *ni)
 	int sdh_bad = 0, sii_bad = 0, nr_live;
 	BOOL rebuilt;
 	problem_context_t pctx = {0, };
+
+	if (vol->major_ver >= 3 &&
+			!ntfs_attr_exist(ni, AT_DATA, STREAM_SDS, 4)) {
+		ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, ni->mrec,
+				NULL, NULL);
+		fsck_err_found();
+		ntfs_log_error("$Secure: $SDS stream is missing\n");
+		if (!ntfs_fix_problem(vol, PR_SECURE_SDS_MISSING, &pctx) ||
+				ntfsck_create_secure_sds(ni))
+			return;
+		fsck_err_fixed();
+	}
 
 	na = ntfs_attr_open(ni, AT_DATA, STREAM_SDS, 4);
 	if (!na)

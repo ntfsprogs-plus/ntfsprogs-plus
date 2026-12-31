@@ -34,6 +34,7 @@
 #endif
 #ifdef HAVE_STRING_H
 #include <string.h>
+#include <ctype.h>
 #endif
 #ifdef HAVE_FCNTL_H
 #include <fcntl.h>
@@ -71,6 +72,7 @@
 #include "logfile.h"
 #include "dir.h"
 #include "logging.h"
+#include "mst.h"
 #include "cache.h"
 #include "realpath.h"
 #include "misc.h"
@@ -564,6 +566,18 @@ error_exit:
 	return -1;
 }
 
+static BOOL ntfs_mftmirr_run_ok(ntfs_volume *vol)
+{
+	ntfs_attr *na = vol->mftmirr_na;
+	s64 size = (s64)vol->mftmirr_size << vol->mft_record_size_bits;
+
+	return na && NAttrNonResident(na) &&
+		!ntfs_attr_map_runlist(na, 0) && na->rl &&
+		!na->rl[0].vcn && na->rl[0].lcn >= 0 &&
+		na->rl[0].length <= vol->nr_clusters - na->rl[0].lcn &&
+		(na->rl[0].length << vol->cluster_size_bits) >= size;
+}
+
 /**
  * ntfs_mftmirr_load - load the $MFTMirr and setup the ntfs volume with it
  * @vol:	ntfs volume whose $MFTMirr to load
@@ -594,16 +608,17 @@ static int ntfs_mftmirr_load(ntfs_volume *vol)
 	}
 
 	vol->mftmirr_na = ntfs_attr_open(vol->mftmirr_ni, AT_DATA, AT_UNNAMED, 0);
-	if (!vol->mftmirr_na) {
+	if (NVolFsck(vol) || NVolReadOnly(vol)) {
+		if (!ntfs_mftmirr_run_ok(vol) ||
+				vol->mftmirr_na->rl->lcn != vol->mftmirr_lcn)
+			NVolSetMftMirrBad(vol);
+	} else if (!vol->mftmirr_na) {
 		ntfs_log_perror("Failed to open $MFTMirr/$DATA");
 		goto error_exit;
-	}
-
-	if (ntfs_attr_map_runlist(vol->mftmirr_na, 0) < 0) {
+	} else if (ntfs_attr_map_runlist(vol->mftmirr_na, 0) < 0) {
 		ntfs_log_perror("Failed to map runlist of $MFTMirr/$DATA");
 		goto error_exit;
-	}
-	if (vol->mftmirr_na->rl->lcn != vol->mftmirr_lcn) {
+	} else if (vol->mftmirr_na->rl->lcn != vol->mftmirr_lcn) {
 		ntfs_log_error("Bad $MFTMirr lcn 0x%llx, want 0x%llx\n",
 				(long long)vol->mftmirr_na->rl->lcn,
 				(long long)vol->mftmirr_lcn);
@@ -812,6 +827,7 @@ static BOOL ntfsck_verify_boot_sector(ntfs_volume *vol)
 		}
 	} else {
 		ntfs_log_error("Boot sector: invalid boot sector\n");
+		ntfs_free(ntfs_boot);
 		return 1;
 	}
 
@@ -893,22 +909,17 @@ static int ntfs_recover_mft(ntfs_volume *vol, MFT_RECORD *src_mrec, LCN dest_mft
 	return 0;
 }
 
-/*
- * Set VOLUME_IS_DIRTY in the volume information of a $Volume record.
- * Returns 1 if it was already set, 0 if it is set now, or -1 if the record
- * has no usable volume information.
- */
-static int ntfs_mount_set_dirty(ntfs_volume *vol, MFT_RECORD *m)
+static VOLUME_INFORMATION *ntfs_mount_vol_info(ntfs_volume *vol,
+		MFT_RECORD *m)
 {
 	u32 used = le32_to_cpu(m->bytes_in_use);
 	u32 off = le16_to_cpu(m->attrs_offset);
 	u32 len, vlen;
 	u16 voff;
 	ATTR_RECORD *a;
-	VOLUME_INFORMATION *vi;
 
 	if (used > vol->mft_record_size)
-		return -1;
+		return NULL;
 	while (off + offsetof(ATTR_RECORD, flags) <= used) {
 		a = (ATTR_RECORD *)((u8 *)m + off);
 		if (a->type == AT_END)
@@ -922,16 +933,117 @@ static int ntfs_mount_set_dirty(ntfs_volume *vol, MFT_RECORD *m)
 			vlen = le32_to_cpu(a->value_length);
 			if (vlen < offsetof(VOLUME_INFORMATION, flags) + 2 ||
 					voff > len || vlen > len - voff)
-				return -1;
-			vi = (VOLUME_INFORMATION *)((u8 *)a + voff);
-			if (vi->flags & VOLUME_IS_DIRTY)
-				return 1;
-			vi->flags |= VOLUME_IS_DIRTY;
-			return 0;
+				return NULL;
+			return (VOLUME_INFORMATION *)((u8 *)a + voff);
 		}
 		off += len;
 	}
-	return -1;
+	return NULL;
+}
+
+/*
+ * Set VOLUME_IS_DIRTY in the volume information of a $Volume record.
+ * Returns 1 if it was already set, 0 if it is set now, or -1 if the record
+ * has no usable volume information.
+ */
+static int ntfs_mount_set_dirty(ntfs_volume *vol, MFT_RECORD *m)
+{
+	VOLUME_INFORMATION *vi = ntfs_mount_vol_info(vol, m);
+
+	if (!vi)
+		return -1;
+	if (vi->flags & VOLUME_IS_DIRTY)
+		return 1;
+	vi->flags |= VOLUME_IS_DIRTY;
+	return 0;
+}
+
+static int ntfs_mount_insert_vol_info(ntfs_volume *vol, MFT_RECORD *m)
+{
+	u32 used = le32_to_cpu(m->bytes_in_use);
+	u32 off = le16_to_cpu(m->attrs_offset);
+	u32 voff = offsetof(ATTR_RECORD, resident_end);
+	u32 alen = (voff + sizeof(VOLUME_INFORMATION) + 7) & ~7;
+	u32 ins = 0, len;
+	u16 inst = le16_to_cpu(m->next_attr_instance);
+	ATTR_RECORD *a;
+	VOLUME_INFORMATION *vi;
+
+	if (used > le32_to_cpu(m->bytes_allocated) ||
+			used > vol->mft_record_size ||
+			alen > le32_to_cpu(m->bytes_allocated) - used)
+		return -1;
+	for (;;) {
+		if (off + sizeof(le32) > used)
+			return -1;
+		a = (ATTR_RECORD *)((u8 *)m + off);
+		if (!ins && (a->type == AT_END || le32_to_cpu(a->type) >
+					le32_to_cpu(AT_VOLUME_INFORMATION)))
+			ins = off;
+		if (a->type == AT_END)
+			break;
+		if (a->type == AT_VOLUME_INFORMATION ||
+				off + offsetof(ATTR_RECORD, flags) > used)
+			return -1;
+		len = le32_to_cpu(a->length);
+		if (!len || len > used - off)
+			return -1;
+		if (le16_to_cpu(a->instance) >= inst)
+			inst = le16_to_cpu(a->instance) + 1;
+		off += len;
+	}
+	memmove((u8 *)m + ins + alen, (u8 *)m + ins, used - ins);
+	a = (ATTR_RECORD *)((u8 *)m + ins);
+	memset(a, 0, alen);
+	a->type = AT_VOLUME_INFORMATION;
+	a->length = cpu_to_le32(alen);
+	a->name_offset = cpu_to_le16(voff);
+	a->instance = cpu_to_le16(inst);
+	a->value_length = cpu_to_le32(sizeof(VOLUME_INFORMATION));
+	a->value_offset = cpu_to_le16(voff);
+	vi = (VOLUME_INFORMATION *)((u8 *)a + voff);
+	vi->major_ver = 3;
+	vi->minor_ver = 1;
+	vi->flags = VOLUME_IS_DIRTY;
+	m->bytes_in_use = cpu_to_le32(used + alen);
+	m->next_attr_instance = cpu_to_le16(inst + 1);
+	return 0;
+}
+
+static int ntfs_mount_vol_info_recreate(ntfs_volume *vol,
+		const MFT_RECORD *src)
+{
+	int (*before)(struct ntfs_device *) = vol->dev->d_before_write;
+	problem_context_t pctx = {0, };
+	MFT_RECORD *m;
+	int ret = -1;
+
+	if (!NVolFsck(vol) || vol->fsck_vol_info_tried)
+		return -1;
+	vol->fsck_vol_info_tried = TRUE;
+	fsck_err_found();
+	m = ntfs_malloc(vol->mft_record_size);
+	if (!m)
+		return -1;
+	memcpy(m, src, vol->mft_record_size);
+	if (ntfs_mount_insert_vol_info(vol, m)) {
+		ntfs_log_error("Cannot add volume information to $Volume\n");
+		goto out;
+	}
+	if (!ntfs_fix_problem(vol, PR_VOLUME_INFO_MISSING, &pctx))
+		goto out;
+	vol->dev->d_before_write = NULL;
+	if (ntfs_recover_mft(vol, m, vol->mft_lcn, FILE_Volume) ||
+			(!NVolMftMirrBad(vol) &&
+			 ntfs_recover_mft(vol, m, vol->mftmirr_lcn, FILE_Volume))) {
+		vol->dev->d_before_write = before;
+		goto out;
+	}
+	fsck_err_fixed();
+	ret = 0;
+out:
+	free(m);
+	return ret;
 }
 
 /* No copy of $Volume can carry the dirty flag: write nothing. */
@@ -955,7 +1067,7 @@ static int ntfs_mount_no_mark(void)
 static int ntfs_mount_mark_dirty_from_disk(ntfs_volume *vol)
 {
 	LCN lcn[2] = { vol->mft_lcn, vol->mftmirr_lcn };
-	MFT_RECORD *copy[2], *fix;
+	MFT_RECORD *copy[2], *fix, *bare = NULL;
 	u8 *buf;
 	int k, n = 0, ret = -1;
 
@@ -969,6 +1081,8 @@ static int ntfs_mount_mark_dirty_from_disk(ntfs_volume *vol)
 		int set;
 
 		copy[k] = (MFT_RECORD *)(buf + k * vol->mft_record_size);
+		if (k && NVolMftMirrBad(vol))
+			continue;
 		/* A copy that cannot be read fails the check. */
 		if (ntfs_mst_pread(vol->dev, (lcn[k] << vol->cluster_size_bits) +
 					FILE_Volume * vol->mft_record_size, 1,
@@ -977,8 +1091,11 @@ static int ntfs_mount_mark_dirty_from_disk(ntfs_volume *vol)
 		if (ntfs_mount_record_check(vol, FILE_Volume, copy[k]))
 			continue;
 		set = ntfs_mount_set_dirty(vol, copy[k]);
-		if (set < 0)
+		if (set < 0) {
+			if (!bare)
+				bare = copy[k];
 			continue;
+		}
 		if (!set && ntfs_recover_mft(vol, copy[k], lcn[k], FILE_Volume))
 			goto out;
 		n++;
@@ -987,12 +1104,19 @@ static int ntfs_mount_mark_dirty_from_disk(ntfs_volume *vol)
 		ret = 0;
 		goto out;
 	}
+	if (bare) {
+		if (ntfs_mount_vol_info_recreate(vol, bare))
+			ret = ntfs_mount_no_mark();
+		else
+			ret = 0;
+		goto out;
+	}
 	if (ntfs_mount_record_repair(vol, FILE_Volume, copy[0], copy[1], fix) ||
 			ntfs_mount_set_dirty(vol, fix) < 0) {
 		ret = ntfs_mount_no_mark();
 		goto out;
 	}
-	for (k = 0; k < 2; k++)
+	for (k = 0; k < (NVolMftMirrBad(vol) ? 1 : 2); k++)
 		if (ntfs_recover_mft(vol, fix, lcn[k], FILE_Volume))
 			goto out;
 	ret = 0;
@@ -1318,6 +1442,80 @@ out:
  * Return:  inode  Success, hiberfil.sys is valid
  *	    NULL   hiberfil.sys doesn't exist or some other error occurred
  */
+static u64 ntfs_hiberfile_scan(ntfs_volume *vol, const char *name)
+{
+	size_t len = strlen(name);
+	MFT_RECORD *m;
+	s64 nr, rec;
+	u64 found = (u64)-1;
+
+	if (!vol->mft_na) {
+		errno = EIO;
+		return found;
+	}
+	m = ntfs_malloc(vol->mft_record_size);
+	if (!m)
+		return found;
+	nr = vol->mft_na->initialized_size >> vol->mft_record_size_bits;
+	for (rec = FILE_first_user; rec < nr && found == (u64)-1; rec++) {
+		ATTR_RECORD *a;
+		MFT_RECORD hdr;
+		u32 off;
+
+		if (ntfs_attr_pread(vol->mft_na, rec << vol->mft_record_size_bits,
+					sizeof(hdr), &hdr) != sizeof(hdr) ||
+				!ntfs_is_file_record(hdr.magic) ||
+				!(hdr.flags & MFT_RECORD_IN_USE) ||
+				hdr.base_mft_record ||
+				ntfs_attr_pread(vol->mft_na, rec << vol->mft_record_size_bits,
+					vol->mft_record_size, m) != vol->mft_record_size ||
+				ntfs_mst_post_read_fixup((NTFS_RECORD *)m,
+					vol->mft_record_size) ||
+				!ntfs_is_file_record(m->magic) ||
+				!(m->flags & MFT_RECORD_IN_USE) || m->base_mft_record ||
+				le32_to_cpu(m->bytes_in_use) > vol->mft_record_size)
+			continue;
+		off = le16_to_cpu(m->attrs_offset);
+		while (off + offsetof(ATTR_RECORD, resident_end) <=
+				le32_to_cpu(m->bytes_in_use)) {
+			FILE_NAME_ATTR *fn;
+			size_t i;
+
+			a = (ATTR_RECORD *)((u8 *)m + off);
+			if (a->type == AT_END ||
+					le32_to_cpu(a->length) <
+					offsetof(ATTR_RECORD, resident_end) ||
+					off + le32_to_cpu(a->length) >
+					le32_to_cpu(m->bytes_in_use))
+				break;
+			off += le32_to_cpu(a->length);
+			if (a->type != AT_FILE_NAME || a->non_resident ||
+					le16_to_cpu(a->value_offset) +
+					sizeof(FILE_NAME_ATTR) + len * 2 >
+					le32_to_cpu(a->length))
+				continue;
+			fn = (FILE_NAME_ATTR *)((u8 *)a +
+					le16_to_cpu(a->value_offset));
+			if (MREF_LE(fn->parent_directory) != FILE_root ||
+					fn->file_name_length != len)
+				continue;
+			for (i = 0; i < len; i++)
+				if (le16_to_cpu(fn->file_name[i]) > 0x7f ||
+						tolower(le16_to_cpu(fn->file_name[i])) !=
+						tolower((unsigned char)name[i]))
+					break;
+			if (i == len) {
+				found = rec;
+				break;
+			}
+		}
+	}
+	free(m);
+	if (found == (u64)-1)
+		errno = ENOENT;
+	return found;
+}
+
 static ntfs_inode *ntfs_hiberfile_open(ntfs_volume *vol)
 {
 	u64 inode;
@@ -1345,6 +1543,8 @@ static ntfs_inode *ntfs_hiberfile_open(ntfs_volume *vol)
 	}
 
 	inode = ntfs_inode_lookup_by_name(ni_root, unicode, unicode_len);
+	if (inode == (u64)-1 && errno != ENOENT)
+		inode = ntfs_hiberfile_scan(vol, hiberfile);
 	if (inode == (u64)-1) {
 		ntfs_log_debug("Couldn't find file '%s'.\n", hiberfile);
 		goto out;
@@ -1575,6 +1775,9 @@ static BOOL ntfs_mftmirr_semantic_valid(ntfs_volume *vol, MFT_RECORD *m,
 
 	/* They must be referenced from at least one directory. */
 	if (le16_to_cpu(m->link_count) < 1)
+		return FALSE;
+
+	if (mftno == FILE_Volume && !ntfs_mount_vol_info(vol, m))
 		return FALSE;
 
 	/* On NTFS 3.1+ the record stores its own number; it must match. */
@@ -1950,22 +2153,36 @@ static const unsigned char ntfs_attrdef_default[2560] = {
 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
-/*
- * ntfs_attrdef_default_flags - canonical $AttrDef flags for a standard type
- *
- * Returns the flags the default NTFS 3.x table assigns to @type, or (le32)~0
- * when @type is not one of the fixed standard entries (a user-defined or
- * newer-version attribute we have no reference for).
- */
-static le32 ntfs_attrdef_default_flags(le32 type)
+static const ATTR_DEF *ntfs_attrdef_default_entry(le32 type)
 {
 	const ATTR_DEF *ad = (const ATTR_DEF *)ntfs_attrdef_default;
 	const u8 *end = ntfs_attrdef_default + sizeof(ntfs_attrdef_default);
 
 	for (; (const u8 *)ad + sizeof(ATTR_DEF) <= end && ad->type; ++ad)
 		if (ad->type == type)
-			return ad->flags;
-	return cpu_to_le32(~0U);
+			return ad;
+	return NULL;
+}
+
+static BOOL ntfs_attrdef_entry_matches(const ATTR_DEF *ad,
+		const ATTR_DEF *def)
+{
+	s64 min_size = sle64_to_cpu(ad->min_size);
+	s64 max_size = sle64_to_cpu(ad->max_size);
+	s64 def_max = sle64_to_cpu(def->max_size);
+	int n;
+
+	for (n = 0; n < 0x40 && def->name[n]; n++)
+		;
+	if (memcmp(ad->name, def->name, min(n + 1, 0x40) * sizeof(ntfschar)))
+		return FALSE;
+	if (ad->flags != def->flags)
+		return FALSE;
+	if (min_size > sle64_to_cpu(def->min_size))
+		return FALSE;
+	if (max_size >= 0 && (def_max < 0 || max_size < def_max))
+		return FALSE;
+	return TRUE;
 }
 
 /*
@@ -1982,39 +2199,52 @@ static le32 ntfs_attrdef_default_flags(le32 type)
  *     real NTFS version, so a mismatch means corruption),
  *   - the fundamental types $STANDARD_INFORMATION/$FILE_NAME/$DATA are present.
  *
- * Returns TRUE when the table is usable, FALSE when it is definitely corrupt.
+ * Returns 0 when the table is usable, or the problem code when it is corrupt.
  */
-static BOOL ntfs_attrdef_check(const ntfs_volume *vol)
+static problem_code_t ntfs_attrdef_check(const ntfs_volume *vol)
 {
 	const ATTR_DEF *ad;
 	const u8 *base = (const u8 *)vol->attrdef;
 	s32 len = vol->attrdef_len;
 	u32 prev_type = 0;
+	int entries = 0, def_entries = 0;
+	BOOL ntfs3 = vol->major_ver >= 3;
+	BOOL terminated = FALSE;
 	BOOL have_si = FALSE, have_fn = FALSE, have_data = FALSE;
 
-	if (!base || len < (s32)sizeof(ATTR_DEF))
-		return FALSE;
+	if (!base)
+		return PR_ATTRDEF_UNREADABLE;
+	if (len % sizeof(ATTR_DEF))
+		return PR_ATTRDEF_LENGTH_INVALID;
+	if (len < (s32)sizeof(ATTR_DEF))
+		return PR_ATTRDEF_CORRUPTED;
 
 	for (ad = vol->attrdef;
-			(((const u8 *)ad - base) + (s32)sizeof(ATTR_DEF) <= len)
-				&& ad->type;
+			((const u8 *)ad - base) + (s32)sizeof(ATTR_DEF) <= len;
 			++ad) {
 		u32 type = le32_to_cpu(ad->type);
 		s64 min_size = sle64_to_cpu(ad->min_size);
 		s64 max_size = sle64_to_cpu(ad->max_size);
-		le32 def_flags = ntfs_attrdef_default_flags(ad->type);
+		const ATTR_DEF *def = ntfs_attrdef_default_entry(ad->type);
 
+		if (!type) {
+			terminated = TRUE;
+			break;
+		}
 		if (type <= prev_type)		/* must be sorted, no duplicates */
-			return FALSE;
+			return PR_ATTRDEF_CORRUPTED;
 		prev_type = type;
 
 		if (min_size < 0)
-			return FALSE;
+			return PR_ATTRDEF_CORRUPTED;
 		if (max_size >= 0 && min_size > max_size)
-			return FALSE;
+			return PR_ATTRDEF_CORRUPTED;
 
-		if (def_flags != cpu_to_le32(~0U) && ad->flags != def_flags)
-			return FALSE;
+		if (def && ad->flags != def->flags)
+			return PR_ATTRDEF_CORRUPTED;
+		if (ntfs3 && (!def || !ntfs_attrdef_entry_matches(ad, def)))
+			return PR_ATTRDEF_CORRUPTED;
+		entries++;
 
 		if (type == le32_to_cpu(AT_STANDARD_INFORMATION))
 			have_si = TRUE;
@@ -2024,7 +2254,15 @@ static BOOL ntfs_attrdef_check(const ntfs_volume *vol)
 			have_data = TRUE;
 	}
 
-	return have_si && have_fn && have_data;
+	if (!have_si || !have_fn || !have_data)
+		return PR_ATTRDEF_CORRUPTED;
+	if (ntfs3) {
+		for (ad = (const ATTR_DEF *)ntfs_attrdef_default; ad->type; ++ad)
+			def_entries++;
+		if (!terminated || entries != def_entries)
+			return PR_ATTRDEF_CORRUPTED;
+	}
+	return 0;
 }
 
 /*
@@ -2052,6 +2290,76 @@ static int ntfs_attrdef_repair(ntfs_volume *vol)
 	vol->attrdef_len = sizeof(ntfs_attrdef_default);
 	return ntfs_mount_stream_repair(vol, FILE_AttrDef,
 			ntfs_attrdef_default, sizeof(ntfs_attrdef_default));
+}
+
+static int ntfs_upcase_load(ntfs_volume *vol, ntfs_inode *ni)
+{
+	ntfs_attr *na;
+	s64 l;
+	int ret = -1;
+
+	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+	if (na && na->name_len) {
+		ntfs_attr_close(na);
+		na = NULL;
+		errno = ENOENT;
+	}
+	if (!na) {
+		ntfs_log_perror("Failed to open $UpCase/$DATA");
+		return -1;
+	}
+	/*
+	 * Note: Normally, the upcase table has a length equal to 65536
+	 * 2-byte Unicode characters. Anyway we currently can only process
+	 * such characters.
+	 */
+	if ((na->data_size - 2) & ~0x1fffeULL) {
+		ntfs_log_error("Error: Upcase table is invalid (want size even "
+				"<= 131072).\n");
+		errno = EINVAL;
+		goto out;
+	}
+	if (vol->upcase_len != na->data_size >> 1) {
+		vol->upcase_len = na->data_size >> 1;
+		/* Throw away default table. */
+		free(vol->upcase);
+		vol->upcase = ntfs_malloc(na->data_size);
+		if (!vol->upcase) {
+			vol->upcase_len = 0;
+			goto out;
+		}
+	}
+	/* Read in the $DATA attribute value into the buffer. */
+	l = ntfs_attr_pread(na, 0, na->data_size, vol->upcase);
+	if (l != na->data_size) {
+		ntfs_log_error("Failed to read $UpCase, unexpected length "
+				"(%lld != %lld).\n", (long long)l,
+				(long long)na->data_size);
+		errno = EIO;
+		goto out;
+	}
+	ret = 0;
+out:
+	ntfs_attr_close(na);
+	return ret;
+}
+
+static BOOL ntfs_volume_version_valid(u8 major, u8 minor)
+{
+	return (major == 1 && minor == 2) || (major == 3 && minor <= 1);
+}
+
+static BOOL ntfs_volume_has_extend(ntfs_volume *vol)
+{
+	MFT_RECORD *m = ntfs_malloc(vol->mft_record_size);
+	BOOL ret = FALSE;
+
+	if (m && ntfs_mft_records_read(vol, FILE_Extend, 1, m) == 0 &&
+			ntfs_is_file_record(m->magic))
+		ret = (m->flags & (MFT_RECORD_IN_USE | MFT_RECORD_IS_DIRECTORY)) ==
+			(MFT_RECORD_IN_USE | MFT_RECORD_IS_DIRECTORY);
+	free(m);
+	return ret;
 }
 
 /**
@@ -2092,6 +2400,7 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 	unsigned int k;
 	u32 u;
 	BOOL need_fallback_ro;
+	problem_code_t attrdef_problem;
 	problem_context_t pctx = {0, };
 
 	need_fallback_ro = FALSE;
@@ -2122,8 +2431,12 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 		goto error_exit;
 	}
 
-	l = ntfs_attr_mst_pread(vol->mftmirr_na, 0, vol->mftmirr_size,
-			vol->mft_record_size, m2);
+	if (NVolMftMirrBad(vol)) {
+		memset(m2, 0, vol->mftmirr_size << vol->mft_record_size_bits);
+		l = vol->mftmirr_size;
+	} else
+		l = ntfs_attr_mst_pread(vol->mftmirr_na, 0, vol->mftmirr_size,
+				vol->mft_record_size, m2);
 	if (l != vol->mftmirr_size) {
 		if (l == -1) {
 			ntfs_log_perror("Failed to read $MFTMirr");
@@ -2176,11 +2489,16 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 						goto io_error_exit;
 					}
 					fsck_err_fixed();
-				} else
+				} else if (!NVolFsNoRepair(vol)) {
 					goto io_error_exit;
+				}
 				continue;
 			}
 
+			if (NVolMftMirrBad(vol) ||
+					(i == FILE_Volume && !ntfs_mount_vol_info(vol, mrec) &&
+					 !ntfs_mount_vol_info(vol, mrec2)))
+				continue;
 			fsck_err_found();
 			if (ntfs_fix_problem(vol, PR_MOUNT_MFT_MFTMIRR_MISMATCH, &pctx)) {
 				if (ntfs_mount_recover(vol, mrec, vol->mftmirr_lcn,
@@ -2209,8 +2527,9 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 						mrec2, repair_buf)) {
 				if (ntfs_mount_recover(vol, repair_buf, vol->mft_lcn,
 							FILE_MFT + i) ||
-						ntfs_mount_recover(vol, repair_buf,
-							vol->mftmirr_lcn, FILE_MFT + i)) {
+						(!NVolMftMirrBad(vol) &&
+						 ntfs_mount_recover(vol, repair_buf,
+							vol->mftmirr_lcn, FILE_MFT + i))) {
 					ntfs_log_perror("Error correcting $MFT/$MFTMirr record : %d", i);
 					goto io_error_exit;
 				}
@@ -2269,46 +2588,24 @@ skip_compare_mft:
 		ntfs_log_perror("Failed to open inode FILE_UpCase");
 		goto error_exit;
 	}
-	/* Get an ntfs attribute for $UpCase/$DATA. */
-	na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-	if (!na) {
-		ntfs_log_perror("Failed to open ntfs attribute");
-		ntfs_inode_close(ni);
-		goto error_exit;
-	}
-	/*
-	 * Note: Normally, the upcase table has a length equal to 65536
-	 * 2-byte Unicode characters. Anyway we currently can only process
-	 * such characters.
-	 */
-	if ((na->data_size - 2) & ~0x1fffeULL) {
-		ntfs_log_error("Error: Upcase table is invalid (want size even "
-				"<= 131072).\n");
-		errno = EINVAL;
-		goto error_close;
-	}
-	if (vol->upcase_len != na->data_size >> 1) {
-		vol->upcase_len = na->data_size >> 1;
-		/* Throw away default table. */
-		free(vol->upcase);
-		vol->upcase = ntfs_malloc(na->data_size);
-		if (!vol->upcase)
-			goto error_close;
-	}
-	/* Read in the $DATA attribute value into the buffer. */
-	l = ntfs_attr_pread(na, 0, na->data_size, vol->upcase);
-	if (l != na->data_size) {
-		ntfs_log_error("Failed to read $UpCase, unexpected length "
-				"(%lld != %lld).\n", (long long)l,
-				(long long)na->data_size);
-		errno = EIO;
-		goto error_close;
-	}
-	/* Done with the $UpCase mft record. */
-	ntfs_attr_close(na);
+	i = ntfs_upcase_load(vol, ni);
+	eo = errno;
 	if (ntfs_inode_close(ni)) {
 		ntfs_log_perror("Failed to close $UpCase");
 		goto error_exit;
+	}
+	if (i) {
+		if (!NVolFsck(vol)) {
+			errno = eo;
+			goto error_exit;
+		}
+		ntfs_log_error("$UpCase cannot be read, using the default "
+				"table\n");
+		free(vol->upcase);
+		vol->upcase_len = ntfs_upcase_build_default(&vol->upcase);
+		if (!vol->upcase_len || !vol->upcase)
+			goto error_exit;
+		goto upcase_ok;
 	}
 	/* Consistency check of $UpCase, restricted to plain ASCII chars */
 	k = 0x20;
@@ -2343,6 +2640,7 @@ upcase_ok:
 	 * vol structure accordingly.
 	 */
 	ntfs_log_debug("Loading $Volume...\n");
+load_volume:
 	vol->vol_ni = ntfs_inode_open(vol, FILE_Volume);
 	if (!vol->vol_ni) {
 		ntfs_log_perror("Failed to open inode FILE_Volume");
@@ -2356,9 +2654,28 @@ upcase_ok:
 	/* Find the $VOLUME_INFORMATION attribute. */
 	if (ntfs_attr_lookup(AT_VOLUME_INFORMATION, AT_UNNAMED, 0, 0, 0, NULL,
 				0, ctx)) {
-		ntfs_log_perror("$VOLUME_INFORMATION attribute not found in "
-				"$Volume");
-		goto error_exit;
+		int write_failures = fsck_write_failures;
+
+		if (errno != ENOENT || !NVolFsck(vol)) {
+			ntfs_log_perror("$VOLUME_INFORMATION attribute not found in "
+					"$Volume");
+			goto error_exit;
+		}
+		if (!ntfs_mount_vol_info_recreate(vol, vol->vol_ni->mrec)) {
+			ntfs_attr_put_search_ctx(ctx);
+			ctx = NULL;
+			if (ntfs_inode_close(vol->vol_ni)) {
+				vol->vol_ni = NULL;
+				goto error_exit;
+			}
+			goto load_volume;
+		}
+		if (fsck_write_failures != write_failures)
+			goto error_exit;
+		vol->major_ver = 3;
+		vol->minor_ver = 1;
+		vol->flags = VOLUME_IS_DIRTY;
+		goto vol_info_done;
 	}
 	a = ctx->attr;
 	/* Has to be resident. */
@@ -2379,12 +2696,33 @@ upcase_ok:
 		errno = EIO;
 		goto error_exit;
 	}
+	if (NVolFsck(vol) &&
+			!ntfs_volume_version_valid(vinf->major_ver, vinf->minor_ver)) {
+		ntfs_log_error("$Volume has an invalid NTFS version %u.%u\n",
+				vinf->major_ver, vinf->minor_ver);
+		fsck_err_found();
+		if (!ntfs_volume_has_extend(vol)) {
+			ntfs_log_error("Cannot tell the NTFS version; leaving it\n");
+		} else if (ntfs_fix_problem(vol, PR_VOLUME_VERSION_INVALID,
+					&pctx)) {
+			vinf->major_ver = 3;
+			vinf->minor_ver = 1;
+			vinf->flags |= VOLUME_IS_DIRTY;
+			ntfs_inode_mark_dirty(vol->vol_ni);
+			if (ntfs_inode_sync(vol->vol_ni)) {
+				ntfs_log_perror("Failed to write the NTFS version");
+				goto error_exit;
+			}
+			fsck_err_fixed();
+		}
+	}
 	/* Setup vol from the volume information attribute value. */
 	vol->major_ver = vinf->major_ver;
 	vol->minor_ver = vinf->minor_ver;
 	/* Do not use le16_to_cpu() macro here as our VOLUME_FLAGS are
 	   defined using cpu_to_le16() macro and hence are consistent. */
 	vol->flags = vinf->flags;
+vol_info_done:
 	/*
 	 * Reinitialize the search context for the $Volume/$VOLUME_NAME lookup.
 	 */
@@ -2483,12 +2821,13 @@ upcase_ok:
 	 * mis-drive every attribute bound/resident check the fsck passes make, so in
 	 * fsck mode regenerate the default table.
 	 */
-	if (!vol->attrdef || !ntfs_attrdef_check(vol)) {
+	attrdef_problem = ntfs_attrdef_check(vol);
+	if (attrdef_problem) {
 		if (NVolFsck(vol)) {
 			int write_failures = fsck_write_failures;
 
 			fsck_err_found();
-			if (!ntfs_fix_problem(vol, PR_ATTRDEF_CORRUPTED, &pctx)) {
+			if (!ntfs_fix_problem(vol, attrdef_problem, &pctx)) {
 				ntfs_log_error("Corrupted file $AttrDef\n");
 			} else if (!ntfs_attrdef_repair(vol)) {
 				ntfs_log_info("$AttrDef regenerated from the "
@@ -2561,10 +2900,6 @@ upcase_ok:
 	}
 
 	return vol;
-error_close :
-	ntfs_attr_close(na);
-	ntfs_inode_close(ni);
-	goto error_exit;
 io_error_exit:
 	errno = EIO;
 error_exit:

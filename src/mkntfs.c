@@ -129,6 +129,7 @@ extern int optind;
 #include "bootsect.h"
 #include "device.h"
 #include "dir.h"
+#include "logfile.h"
 #include "mft.h"
 #include "mst.h"
 #include "runlist.h"
@@ -4121,42 +4122,15 @@ static BOOL mkntfs_initialize_rl_logfile(void)
 	 * Determine logfile_size from volume_size (rounded up to a cluster),
 	 * making sure it does not overflow the end of the volume.
 	 */
-	if (volume_size < 2048LL * 1024)		/* < 2MiB	*/
-		g_logfile_size = 256LL * 1024;		/*   -> 256kiB	*/
-	else if (volume_size < 4000000LL)		/* < 4MB	*/
-		g_logfile_size = 512LL * 1024;		/*   -> 512kiB	*/
-	else if (volume_size <= 200LL * 1024 * 1024)	/* < 200MiB	*/
-		g_logfile_size = 2048LL * 1024;		/*   -> 2MiB	*/
-	else	{
-		/*
-		 * FIXME: The $LogFile size is 64 MiB upwards from 12GiB but
-		 * the "200" divider below apparently approximates "100" or
-		 * some other value as the volume size decreases. For example:
-		 *      Volume size   LogFile size    Ratio
-		 *	  8799808        46048       191.100
-		 *	  8603248        45072       190.877
-		 *	  7341704        38768       189.375
-		 *	  6144828        32784       187.433
-		 *	  4192932        23024       182.111
-		 */
-		if (volume_size >= 12LL << 30)		/* > 12GiB	*/
-			g_logfile_size = 64 << 20;	/*   -> 64MiB	*/
-		else
-			g_logfile_size = (volume_size / 200) &
-				~(g_vol->cluster_size - 1);
-	}
-	j = g_logfile_size / g_vol->cluster_size;
-	while (g_rl_logfile[0].lcn + j >= g_vol->nr_clusters) {
-		/*
-		 * $Logfile would overflow volume. Need to make it smaller than
-		 * the standard size. It's ok as we are creating a non-standard
-		 * volume anyway if it is that small.
-		 */
-		g_logfile_size >>= 1;
+	g_logfile_size = ntfs_logfile_default_size(volume_size);
+	for (;;) {
+		g_logfile_size = (g_logfile_size + g_vol->cluster_size - 1) &
+			~(g_vol->cluster_size - 1);
 		j = g_logfile_size / g_vol->cluster_size;
+		if (g_rl_logfile[0].lcn + j < g_vol->nr_clusters || j <= 1)
+			break;
+		g_logfile_size >>= 1;
 	}
-	g_logfile_size = (g_logfile_size + g_vol->cluster_size - 1) &
-		~(g_vol->cluster_size - 1);
 	ntfs_log_debug("$LogFile (journal) size = %ikiB\n",
 			g_logfile_size / 1024);
 	/*

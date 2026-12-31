@@ -1094,6 +1094,42 @@ class JournalTests(unittest.TestCase):
         self.assertIn("stopping before", self.result(4))
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).digest(), before)
 
+    def test_reset_log_option_resets_unreplayable_journal(self):
+        journal, _, page, _ = self.sizes_fixture()
+        payload = bytearray(self.image.read_stream(journal.runs, page * PAGE, PAGE))
+        struct.pack_into("<H", payload, 112, 0x26)
+        journal.write_page(page, payload)
+        run = fixtures.command("ntfsck", "-a", "--reset-log", self.path)
+        output = (run.stdout + run.stderr).decode(errors="replace")
+        self.assertIn(run.returncode, (0, 1), output)
+        self.assertNotIn("stopping before", output)
+        self.assertIn("Scan mft", output)
+        self.result(0, "-n")
+
+    def logfile_major(self):
+        self.image = fixtures.Image(self.path)
+        runs, _ = self.image.data_stream(self.image.record(2))
+        page = self.image.read_stream(runs, 0, 32)
+        return page[:4], struct.unpack_from("<h", page, 28)[0]
+
+    def test_version_2_logfile_is_reset(self):
+        for case in ("clean", "replayed"):
+            with self.subTest(case=case):
+                self.setUp()
+                if case == "clean":
+                    journal = Journal(self.image, major=2)
+                    lsn = journal.lsn(journal.first)
+                    for copy in (0, 1):
+                        journal.restart(copy, lsn, lsn, lsn, clean=True)
+                else:
+                    self.sizes_fixture(major=2)
+                self.assertEqual(self.logfile_major(), (b"RSTR", 2))
+                output = self.result(1, "-y")
+                if case == "clean":
+                    self.assertIn("version 2.0", output)
+                self.assertNotEqual(self.logfile_major()[1], 2)
+                self.result(0, "-n")
+
     def test_relative_data_opcodes_are_ignored_in_redo_and_undo(self):
         for opcode in (0x23, 0x24):
             for undo in (False, True):
@@ -1712,6 +1748,821 @@ class JournalTests(unittest.TestCase):
                 self.assertEqual(fixtures.u16(self.image.record(base), 22), 0x3)
                 self.result(0, "-n")
 
+    def test_logfile_attribute_list_is_removed(self):
+        size = self.image.data_stream(self.image.record(2))[1]
+        self.fixture_operation("--extent", self.path, 2, "0x80")
+        self.assertIn("$LogFile $DATA is missing, resident or in an attribute list",
+                      self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        record = self.image.record(2)
+        self.assertNotIn(0x20, [typ for _, typ, _ in self.image.attrs(record)])
+        runs, actual = self.image.data_stream(record)
+        self.assertEqual(actual, size)
+        self.assertEqual(self.image.read_stream(runs, 0, size), b"\xff" * size)
+
+    def clear_mft_bitmap_bit(self, number):
+        fixtures.RepairTests.clear_mft_bitmap_bit(self, self.image, number)
+
+    def test_garbage_attribute_list_is_rebuilt(self):
+        payload = bytes(range(256)) * 16
+        source = self.directory / "garbage.bin"
+        source.write_bytes(payload)
+        run = fixtures.command("ntfscp", self.path, source, "/garbage.bin")
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        self.image = fixtures.Image(self.path)
+        base = self.image.find("garbage.bin")
+        self.fixture_operation("--extent", self.path, base, "0x80")
+        record = self.image.record(base)
+        attr = self.image.attr(record, 0x20)
+        self.assertEqual(record[attr + 8], 0)
+        value = attr + fixtures.u16(record, attr + 20)
+        length = fixtures.u32(record, attr + 16)
+        record[value:value + length] = (b"asdf\n" * length)[:length]
+        self.image.write_record(base, record)
+        self.result(4, "-n")
+        self.result(1)
+        self.result(0, "-n")
+        run = fixtures.command("ntfscat", self.path, "/garbage.bin")
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        self.assertEqual(run.stdout, payload)
+
+    def test_garbage_nonresident_attribute_list_is_rebuilt(self):
+        payload = bytes(range(256)) * 16
+        source = self.directory / "nonres.bin"
+        source.write_bytes(payload)
+        run = fixtures.command("ntfscp", self.path, source, "/nonres.bin")
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        self.image = fixtures.Image(self.path)
+        base = self.image.find("nonres.bin")
+        self.fixture_operation("--extent", self.path, base, "0x80")
+        self.fixture_operation("--fillal", self.path, base)
+        record = self.image.record(base)
+        attr = self.image.attr(record, 0x20)
+        self.assertEqual(record[attr + 8], 1)
+        runs = self.image.runs(record, attr)
+        size = fixtures.u64(record, attr + 48)
+        self.image.write_stream(runs, 0, (b"asdf\n" * size)[:size])
+        self.result(4, "-n")
+        output = self.result(1, "-y")
+        self.assertIn("Attribute list is corrupted", output)
+        self.result(0, "-n")
+        run = fixtures.command("ntfscat", self.path, "/nonres.bin")
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        self.assertEqual(run.stdout, payload)
+
+    def test_extent_of_deleted_base_is_released(self):
+        for extent_bitmap in ("set", "clear", "reused"):
+            with self.subTest(extent_bitmap=extent_bitmap):
+                self.setUp()
+                source = self.directory / "gone.bin"
+                source.write_bytes(bytes(range(256)) * 16)
+                run = fixtures.command("ntfscp", self.path, source, "/gone.bin")
+                self.assertEqual(run.returncode, 0, run.stderr.decode())
+                self.image = fixtures.Image(self.path)
+                base = self.image.find("gone.bin")
+                extent = int(self.fixture_operation("--extent", self.path, base, "0x80"))
+                record = self.image.record(base)
+                struct.pack_into("<H", record, 22, fixtures.u16(record, 22) & ~1)
+                struct.pack_into("<H", record, 16, fixtures.u16(record, 16) + 1)
+                self.image.write_record(base, record)
+                self.clear_mft_bitmap_bit(base)
+                if extent_bitmap == "clear":
+                    self.clear_mft_bitmap_bit(extent)
+                if extent_bitmap == "reused":
+                    reused = int(self.fixture_operation("--mkdir", self.path, 5, "reused"))
+                    self.assertEqual(reused, base)
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                self.image = fixtures.Image(self.path)
+                self.assertFalse(fixtures.u16(self.image.record(extent), 22) & 1)
+
+    def test_attribute_list_extent_reference_is_repaired(self):
+        payload = bytes(range(256)) * 16
+        for damage in ("stale", "foreign"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                source = self.directory / "extent-ref.bin"
+                source.write_bytes(payload)
+                run = fixtures.command("ntfscp", self.path, source, "/extent-ref.bin")
+                self.assertEqual(run.returncode, 0, (run.stdout + run.stderr).decode())
+                self.image = fixtures.Image(self.path)
+                base = self.image.find("extent-ref.bin")
+                extent = int(self.fixture_operation("--extent", self.path, base, "0x80"))
+                if damage == "stale":
+                    record = self.image.record(base)
+                    attr = self.image.attr(record, 0x20)
+                    offset = attr + fixtures.u16(record, attr + 20)
+                    end = offset + fixtures.u32(record, attr + 16)
+                    while offset < end:
+                        ref = fixtures.u64(record, offset + 16)
+                        if ref & ((1 << 48) - 1) == extent:
+                            struct.pack_into("<Q", record, offset + 16,
+                                             ref + (7 << 48))
+                        offset += fixtures.u16(record, offset + 4)
+                    self.image.write_record(base, record)
+                else:
+                    record = self.image.record(extent)
+                    struct.pack_into("<Q", record, 32, 0)
+                    self.image.write_record(extent, record)
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                run = fixtures.command("ntfscat", self.path, "/extent-ref.bin")
+                self.assertEqual(run.returncode, 0, run.stderr.decode())
+                if damage == "stale":
+                    self.assertEqual(run.stdout, payload)
+
+    def object_id_file(self, name, guid):
+        source = self.directory / name
+        source.write_bytes(name.encode())
+        run = fixtures.command("ntfscp", self.path, source, "/" + name)
+        self.assertEqual(run.returncode, 0, (run.stdout + run.stderr).decode())
+        self.image = fixtures.Image(self.path)
+        number = self.image.find(name)
+        self.fixture_operation("--objid", self.path, number, guid.hex())
+        return number
+
+    def object_id(self, number):
+        record = self.image.record(number)
+        try:
+            offset = self.image.attr(record, 0x40)
+        except StopIteration:
+            return None
+        value = offset + fixtures.u16(record, offset + 20)
+        return bytes(record[value:value + 16])
+
+    def set_object_id(self, number, guid):
+        record = self.image.record(number)
+        offset = self.image.attr(record, 0x40)
+        value = offset + fixtures.u16(record, offset + 20)
+        record[value:value + 16] = guid
+        self.image.write_record(number, record)
+
+    def test_object_id_index_matches_files(self):
+        first, second = bytes(range(1, 17)), bytes(range(17, 33))
+        for damage in ("changed", "duplicate"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                a = self.object_id_file("objid-a.bin", first)
+                b = self.object_id_file("objid-b.bin", second)
+                self.result(0, "-n")
+                if damage == "changed":
+                    self.set_object_id(b, bytes(range(40, 56)))
+                else:
+                    self.set_object_id(b, first)
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                self.image = fixtures.Image(self.path)
+                self.assertEqual(self.object_id(a), first)
+                if damage == "changed":
+                    self.assertEqual(self.object_id(b), bytes(range(40, 56)))
+                else:
+                    self.assertIsNone(self.object_id(b))
+
+    def test_usn_journal_records_are_validated(self):
+        for damage in ("usn", "length", "tail"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                number = int(self.fixture_operation("--usnjrnl", self.path))
+                record = self.image.record(number)
+                runs = self.image.runs(record, self.image.attr(record, 0x80, "$J"))
+                self.result(0, "-n")
+                page = bytearray(self.image.read_stream(runs, 0, 4096))
+                if damage == "usn":
+                    struct.pack_into("<q", page, 0x50 + 0x18, 0x1234)
+                    bad = 0x50
+                elif damage == "length":
+                    struct.pack_into("<I", page, 0x50, 0x54)
+                    bad = 0x50
+                else:
+                    page[0xa0 + 8] = 1
+                    bad = 0xa0 + 8
+                self.image.write_stream(runs, 0, bytes(page))
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                repaired = self.image.read_stream(runs, 0, 8192)
+                self.assertEqual(repaired[:bad], page[:bad])
+                self.assertEqual(repaired[bad:4096], bytes(4096 - bad))
+                self.assertEqual(fixtures.u64(repaired, 4096 + 0x18), 4096)
+
+    def test_directory_hard_link_is_broken(self):
+        for target in ("sibling", "cycle"):
+            with self.subTest(target=target):
+                self.setUp()
+                a = int(self.fixture_operation("--mkdir", self.path, 5, "dir-a"))
+                b = int(self.fixture_operation("--mkdir", self.path, 5, "dir-b"))
+                if target == "sibling":
+                    self.fixture_operation("--link", self.path, b, a, "again")
+                    linked, parent = b, a
+                else:
+                    c = int(self.fixture_operation("--mkdir", self.path, b, "dir-c"))
+                    self.fixture_operation("--link", self.path, b, c, "loop")
+                    linked, parent = b, c
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                self.assertEqual(self.filename_parents(linked), [5])
+                listing = fixtures.command("ntfsls", "-a", "-p",
+                                           "/dir-a" if target == "sibling" else "/dir-b/dir-c",
+                                           self.path)
+                self.assertEqual(listing.returncode, 0, listing.stderr.decode())
+                self.assertNotIn(b"again", listing.stdout)
+                self.assertNotIn(b"loop", listing.stdout)
+
+    def root_entries(self, record):
+        attr = self.image.attr(record, 0x90, "$I30")
+        header = attr + fixtures.u16(record, attr + 20) + 16
+        offset = header + fixtures.u32(record, header)
+        end = header + fixtures.u32(record, header + 4)
+        entries = []
+        while offset < end:
+            length = fixtures.u16(record, offset + 8)
+            if record[offset + 12] & 2:
+                break
+            key = offset + 16
+            name = bytes(record[key + 66:key + 66 + 2 * record[key + 64]])
+            entries.append((offset, length, name.decode("utf-16le")))
+            offset += length
+        return entries
+
+    def index_blocks(self, number):
+        record = self.image.record(number)
+        root = self.image.attr(record, 0x90, "$I30")
+        block_size = fixtures.u32(record, root + fixtures.u16(record, root + 20) + 8)
+        runs = self.image.runs(record, self.image.attr(record, 0xa0, "$I30"))
+        unit = self.image.cluster_size if self.image.cluster_size <= block_size else 512
+        return runs, block_size, unit
+
+    def read_index_block(self, number, vcn):
+        runs, size, unit = self.index_blocks(number)
+        block = bytearray(self.image.read_stream(runs, vcn * unit, size))
+        usa, count = struct.unpack_from("<HH", block, 4)
+        for sector in range(1, count):
+            tail = sector * 512 - 2
+            block[tail:tail + 2] = block[usa + 2 * sector:usa + 2 * sector + 2]
+        return block
+
+    def write_index_block(self, number, vcn, block):
+        runs, size, unit = self.index_blocks(number)
+        block = bytearray(block)
+        usa, count = struct.unpack_from("<HH", block, 4)
+        for sector in range(1, count):
+            tail = sector * 512 - 2
+            block[usa + 2 * sector:usa + 2 * sector + 2] = block[tail:tail + 2]
+            block[tail:tail + 2] = block[usa:usa + 2]
+        self.image.write_stream(runs, vcn * unit, bytes(block))
+
+    @staticmethod
+    def node_entries(data, header):
+        offset = header + fixtures.u32(data, header)
+        entries = []
+        while True:
+            length, flags = fixtures.u16(data, offset + 8), data[offset + 12]
+            vcn = fixtures.u64(data, offset + length - 8) if flags & 1 else None
+            entries.append((offset, length, flags, vcn))
+            if flags & 2:
+                return entries
+            offset += length
+
+    def listing(self, path):
+        run = fixtures.command("ntfsls", "-a", "-p", path, self.path)
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        return sorted(name for name in run.stdout.decode().split()
+                      if name not in (".", ".."))
+
+    def test_duplicate_index_entry_is_deleted(self):
+        for damage in ("copy", "rename"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                number = int(self.fixture_operation("--mkdir", self.path, 5, "dups"))
+                self.fixture_operation("--files", self.path, number, "f", 3)
+                record = self.image.record(number)
+                (first, length, _), (second, _, _), _ = self.root_entries(record)
+                if damage == "copy":
+                    record[second:second + length] = record[first:first + length]
+                else:
+                    record[second + 16 + 66:second + 16 + 74] = "f000".encode("utf-16le")
+                self.image.write_record(number, record)
+                self.assertIn("two entries with the same key", self.result(4, "-n"))
+                output = self.result(1)
+                self.assertNotIn("Initialize all index structure", output)
+                self.result(0, "-n")
+                self.assertEqual(self.listing("/dups"), ["f000", "f001", "f002"])
+
+    def test_duplicate_entries_of_a_deleted_file_are_all_removed(self):
+        number = int(self.fixture_operation("--mkdir", self.path, 5, "gone"))
+        files = [int(x) for x in self.fixture_operation("--files", self.path, number,
+                                                         "f", 3).split()]
+        record = self.image.record(number)
+        (first, length, _), (second, _, _), _ = self.root_entries(record)
+        record[second:second + length] = record[first:first + length]
+        self.image.write_record(number, record)
+        target = fixtures.u64(record, first) & ((1 << 48) - 1)
+        self.assertIn(target, files)
+        dead = self.image.record(target)
+        struct.pack_into("<H", dead, 22, fixtures.u16(dead, 22) & ~1)
+        struct.pack_into("<H", dead, 16, fixtures.u16(dead, 16) + 1)
+        self.image.write_record(target, dead)
+        self.clear_mft_bitmap_bit(target)
+        self.result(4, "-n")
+        self.result(1)
+        self.result(0, "-n")
+        self.assertNotIn("f000", self.listing("/gone"))
+
+    def test_duplicate_removal_keeps_the_exact_entry(self):
+        number = int(self.fixture_operation("--mkdir", self.path, 5, "twins"))
+        self.fixture_operation("--files", self.path, number, "f", 3)
+        record = self.image.record(number)
+        (first, length, _), (second, _, _), _ = self.root_entries(record)
+        kept = bytes(record[first:first + length])
+        namespace = record[first + 16 + 65]
+        record[second:second + length] = kept
+        record[second + 16 + 65] = 2 if namespace != 2 else 1
+        self.image.write_record(number, record)
+        self.assertIn("two entries with the same key", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        record = self.image.record(number)
+        entries = [(offset, name) for offset, _, name in self.root_entries(record)
+                   if name == "f000"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(record[entries[0][0] + 16 + 65], namespace)
+        self.assertEqual(self.listing("/twins"), ["f000", "f001", "f002"])
+
+    def test_missing_directory_index_root_is_created(self):
+        for count in (3, 60):
+            with self.subTest(count=count):
+                self.setUp()
+                number = int(self.fixture_operation("--mkdir", self.path, 5, "noroot"))
+                self.fixture_operation("--files", self.path, number, "f", count)
+                record = self.image.record(number)
+                offset = self.image.attr(record, 0x90, "$I30")
+                length = fixtures.u32(record, offset + 4)
+                used = fixtures.u32(record, 24)
+                record[offset:used - length] = record[offset + length:used]
+                record[used - length:used] = bytes(length)
+                struct.pack_into("<I", record, 24, used - length)
+                self.image.write_record(number, record)
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                self.assertEqual(self.listing("/noroot"),
+                                 ["f%03d" % i for i in range(count)])
+
+    def test_index_tree_shape_is_checked(self):
+        prefix = "x" * 40 + "_"
+        for damage in ("depth", "mixed", "empty"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                number = int(self.fixture_operation("--mkdir", self.path, 5, "tree"))
+                self.fixture_operation("--files", self.path, number, prefix, 300)
+                record = self.image.record(number)
+                root = self.image.attr(record, 0x90, "$I30")
+                header = root + fixtures.u16(record, root + 20) + 16
+                entries = self.node_entries(record, header)
+                self.assertEqual(len(entries), 2)
+                if damage == "depth":
+                    offset, length, _, vcn = entries[-1]
+                    child = self.node_entries(self.read_index_block(number, vcn), 0x18)
+                    self.assertIsNotNone(child[0][3])
+                    struct.pack_into("<Q", record, offset + length - 8, child[0][3])
+                    self.image.write_record(number, record)
+                    message = "not all at the same depth"
+                elif damage == "empty":
+                    vcn = self.node_entries(self.read_index_block(number, entries[0][3]),
+                                            0x18)[0][3]
+                    block = self.read_index_block(number, vcn)
+                    offset = 0x18 + fixtures.u32(block, 0x18)
+                    struct.pack_into("<QHHBxxx", block, offset, 0, 16, 0, 2)
+                    struct.pack_into("<I", block, 0x18 + 4, offset + 16 - 0x18)
+                    self.write_index_block(number, vcn, block)
+                    message = "has an empty leaf block"
+                else:
+                    parent = self.node_entries(self.read_index_block(number, entries[0][3]),
+                                               0x18)
+                    vcn = parent[0][3]
+                    block = self.read_index_block(number, vcn)
+                    offset = self.node_entries(block, 0x18)[-1][0]
+                    struct.pack_into("<HHBxxxQ", block, offset + 8, 24, 0, 3, parent[1][3])
+                    struct.pack_into("<I", block, 0x18 + 4, fixtures.u32(block, 0x18 + 4) + 8)
+                    self.write_index_block(number, vcn, block)
+                    message = "mixes leaf and node entries"
+                self.assertIn(message, self.result(4, "-n"))
+                self.result(1)
+                self.result(0, "-n")
+                self.assertEqual(self.listing("/tree"),
+                                 ["%s%03d" % (prefix, i) for i in range(300)])
+
+    def test_index_sizes_match_whole_blocks(self):
+        for damage in ("allocation", "root"):
+            with self.subTest(damage=damage):
+                self.setUp()
+                number = int(self.fixture_operation("--mkdir", self.path, 5, "sizes"))
+                count = 60 if damage == "allocation" else 3
+                self.fixture_operation("--files", self.path, number, "f", count)
+                record = self.image.record(number)
+                if damage == "allocation":
+                    offset = self.image.attr(record, 0xa0, "$I30")
+                    (vcn, lcn, length), = self.image.runs(record, offset)
+                    spare = lcn + length
+                    self.assertFalse(fixtures.RepairTests.bitmap_cluster_used(
+                        self, self.image, spare))
+                    pairs = offset + fixtures.u16(record, offset + 32)
+                    data = fixtures.RepairTests.mapping_pairs([(vcn, lcn, length + 1)])
+                    record[pairs:pairs + len(data)] = data
+                    size = length * self.image.cluster_size
+                    struct.pack_into("<QQQ", record, offset + 40,
+                                     size + self.image.cluster_size, size + 100, size + 100)
+                    self.image.write_record(number, record)
+                    fixtures.RepairTests.set_bitmap_clusters(self, self.image, [spare])
+                    message = "not a multiple of the index block size"
+                else:
+                    offset = self.image.attr(record, 0x90, "$I30")
+                    length = fixtures.u32(record, offset + 4)
+                    attr = record[offset:offset + length]
+                    fixtures.RepairTests.resize_fixture_attr(record, offset, length + 8)
+                    record[offset:offset + length] = attr
+                    struct.pack_into("<I", record, offset + 4, length + 8)
+                    value = offset + fixtures.u16(record, offset + 20)
+                    struct.pack_into("<I", record, offset + 16,
+                                     fixtures.u32(record, offset + 16) + 8)
+                    struct.pack_into("<I", record, value + 24,
+                                     fixtures.u32(record, value + 24) + 8)
+                    self.image.write_record(number, record)
+                    message = "unused space after its last entry"
+                self.assertIn(message, self.result(4, "-n"))
+                self.result(1)
+                self.result(0, "-n")
+                record = self.image.record(number)
+                if damage == "allocation":
+                    offset = self.image.attr(record, 0xa0, "$I30")
+                    self.assertEqual(fixtures.u64(record, offset + 40), size)
+                    self.assertEqual(fixtures.u64(record, offset + 48), size)
+                    self.assertFalse(fixtures.RepairTests.bitmap_cluster_used(
+                        self, self.image, spare))
+                else:
+                    offset = self.image.attr(record, 0x90, "$I30")
+                    value = offset + fixtures.u16(record, offset + 20)
+                    self.assertEqual(fixtures.u32(record, value + 20),
+                                     fixtures.u32(record, value + 24))
+                self.assertEqual(self.listing("/sizes"),
+                                 ["f%03d" % i for i in range(count)])
+
+    def test_view_index_bitmap_matches_used_blocks(self):
+        files = self.fixture_operation("--files", self.path, 5, "o", 40).split()
+        for i, number in enumerate(files):
+            self.fixture_operation("--objid", self.path, number, bytes([i + 1] * 16).hex())
+        objid = self.image.find("$ObjId")
+        record = self.image.record(objid)
+        runs = self.image.runs(record, self.image.attr(record, 0xa0, "$O"))
+        self.assertGreater(sum(count for _, _, count in runs), 0)
+        offset = self.image.attr(record, 0xb0, "$O")
+        self.assertEqual(record[offset + 8], 0)
+        value = offset + fixtures.u16(record, offset + 20)
+        bitmap = bytes(record[value:value + 8])
+        record[value + 7] |= 0x80
+        self.image.write_record(objid, record)
+        self.assertIn("does not match the index blocks in use", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        record = self.image.record(objid)
+        self.assertEqual(bytes(record[value:value + 8]), bitmap)
+
+    def record_names(self, number):
+        record = self.image.record(number)
+        names = []
+        for offset, typ, _ in self.image.attrs(record):
+            if typ == 0x30:
+                value = offset + fixtures.u16(record, offset + 20)
+                length = record[value + 64]
+                name = bytes(record[value + 66:value + 66 + 2 * length]).decode("utf-16le")
+                names.append((fixtures.u64(record, value) & ((1 << 48) - 1), name,
+                              record[value + 65]))
+        return sorted(names)
+
+    def index_names(self, parent, number):
+        record = self.image.record(parent)
+        root = self.image.attr(record, 0x90, "$I30")
+        header = root + fixtures.u16(record, root + 20) + 16
+        entry = header + fixtures.u32(record, header)
+        end = header + fixtures.u32(record, header + 4)
+        names = []
+        while entry < end and not fixtures.u16(record, entry + 12) & 2:
+            if fixtures.u64(record, entry) & ((1 << 48) - 1) == number:
+                length = record[entry + 16 + 64]
+                key = entry + 16 + 66
+                names.append((parent, bytes(record[key:key + 2 * length]).decode("utf-16le"),
+                              record[entry + 16 + 65]))
+            entry += fixtures.u16(record, entry + 8)
+        return names
+
+    def names_fixture(self, names):
+        dirs = {}
+        number = None
+        for index, (folder, name, space, *rename) in enumerate(names):
+            if folder not in dirs:
+                dirs[folder] = int(self.fixture_operation("--mkdir", self.path, 5, folder))
+            if number is None:
+                number = int(self.fixture_operation("--mkfile", self.path, dirs[folder], name))
+            else:
+                self.fixture_operation("--link", self.path, number, dirs[folder], name)
+            self.fixture_operation("--setns", self.path, number, dirs[folder], name, space,
+                                   *rename)
+        return number, dirs
+
+    def assert_names_repaired(self, names, expected, message):
+        number, dirs = self.names_fixture(names)
+        self.assertIn(message, self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        expected = sorted((dirs[folder], name, space) for folder, name, space in expected)
+        self.assertEqual(self.record_names(number), expected)
+        listed = sorted(sum((self.index_names(parent, number) for parent in dirs.values()), []))
+        self.assertEqual(listed, expected)
+        self.assertEqual(fixtures.u16(self.image.record(number), 18), len(expected))
+        for parent, name, space in expected:
+            if space != 2:
+                self.fixture_operation("--delete", self.path, number, parent, name)
+        self.result(0, "-n")
+        self.assertFalse(fixtures.u16(self.image.record(number), 22) & 1)
+
+    def test_win32_name_without_dos_name_becomes_posix(self):
+        self.assert_names_repaired([("d", "Long File Name.txt", 1)],
+                                   [("d", "Long File Name.txt", 0)], "has no DOS name")
+
+    def test_dos_name_without_win32_name_becomes_win32_and_dos(self):
+        self.assert_names_repaired([("d", "SHORT.TXT", 2)],
+                                   [("d", "SHORT.TXT", 3)], "has no Win32 name")
+
+    def test_dos_name_in_other_directory_is_removed(self):
+        self.assert_names_repaired([("a", "Long File Name.txt", 1), ("b", "LONGFI~1.TXT", 2)],
+                                   [("a", "Long File Name.txt", 0)],
+                                   "is not in the directory of its Win32 name")
+
+    def test_extra_dos_name_is_removed(self):
+        self.assert_names_repaired([("d", "Long File Name.txt", 1), ("e", "LONGFI~2.TXT", 2),
+                                    ("d", "LONGFI~1.TXT", 2)],
+                                   [("d", "Long File Name.txt", 1), ("d", "LONGFI~1.TXT", 2)],
+                                   "has more than one DOS name")
+
+    def test_name_in_missing_directory_is_removed(self):
+        number, dirs = self.names_fixture([("a", "kept.txt", 0), ("b", "stray.txt", 0)])
+        record = self.image.record(number)
+        for offset, typ, _ in self.image.attrs(record):
+            value = offset + fixtures.u16(record, offset + 20)
+            if typ == 0x30 and fixtures.u64(record, value) & ((1 << 48) - 1) == dirs["b"]:
+                struct.pack_into("<Q", record, value, (1 << 48) | 1000)
+        self.image.write_record(number, record)
+        self.assertIn("points to a directory that does not exist", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(self.record_names(number), [(dirs["a"], "kept.txt", 0)])
+        self.assertEqual(fixtures.u16(self.image.record(number), 18), 1)
+
+    def test_control_character_in_only_name_is_replaced(self):
+        number, dirs = self.names_fixture([("d", "bad\x01name.txt", 0)])
+        self.assertIn("contains control characters", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(self.record_names(number), [(dirs["d"], "bad_name.txt", 0)])
+        self.assertEqual(self.index_names(dirs["d"], number), [(dirs["d"], "bad_name.txt", 0)])
+
+    def test_control_character_in_extra_name_is_removed(self):
+        number, dirs = self.names_fixture([("d", "kept.txt", 0), ("d", "bad\x1fname.txt", 0)])
+        self.assertIn("contains control characters", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(self.record_names(number), [(dirs["d"], "kept.txt", 0)])
+        self.assertEqual(fixtures.u16(self.image.record(number), 18), 1)
+
+    def test_identical_dos_and_win32_names_are_merged(self):
+        self.assert_names_repaired([("d", "SAME.TXT", 1), ("d", "SAME.TXU", 2, "SAME.TXT")],
+                                   [("d", "SAME.TXT", 3)], "are identical")
+
+    def test_third_identical_entry_is_a_duplicate(self):
+        self.assert_names_repaired([("d", "SAME.TXT", 1), ("d", "SAME.TXU", 2, "SAME.TXT"),
+                                    ("d", "SAME.TXV", 1, "SAME.TXT")],
+                                   [("d", "SAME.TXT", 3)], "two entries with the same key")
+    def test_identical_names_with_one_index_entry_are_merged(self):
+        for kept in ("win32", "dos"):
+            with self.subTest(kept=kept):
+                self.setUp()
+                number, dirs = self.names_fixture([("d", "SAME.TXT", 1), ("d", "SAME.TXU", 2)])
+                parent = dirs["d"]
+                self.fixture_operation("--unindex", self.path, number, parent,
+                                       "SAME.TXU" if kept == "win32" else "SAME.TXT")
+                self.fixture_operation("--setns", self.path, number, parent, "SAME.TXU", 2,
+                                       "SAME.TXT")
+                self.result(4, "-n")
+                self.result(1)
+                self.result(0, "-n")
+                expected = [(parent, "SAME.TXT", 3)]
+                self.assertEqual(self.record_names(number), expected)
+                self.assertEqual(self.index_names(parent, number), expected)
+                self.assertEqual(fixtures.u16(self.image.record(number), 18), 1)
+                self.fixture_operation("--delete", self.path, number, parent, "SAME.TXT")
+                self.result(0, "-n")
+
+    def test_nameless_orphan_gets_posix_name(self):
+        parent = int(self.fixture_operation("--mkdir", self.path, 5, "d"))
+        number = int(self.fixture_operation("--mkfile", self.path, parent, "lost.bin"))
+        self.fixture_operation("--unname", self.path, number, parent, "lost.bin")
+        self.result(4, "-n")
+        run = subprocess.run([str(BUILD_DIR / "src" / "ntfsck"), "-r", str(self.path)],
+                             input=b"y\n" * 8, capture_output=True, timeout=30)
+        output = (run.stdout + run.stderr).decode(errors="replace")
+        self.assertEqual(run.returncode, 1, output)
+        self.assertIn("has no $FILE_NAME", output)
+        self.assertNotIn("has no DOS name", output)
+        self.result(0, "-n")
+        self.image = fixtures.Image(self.path)
+        lost = self.image.find("lost+found")
+        name = "FSCK_#%d" % number
+        self.assertEqual(self.record_names(number), [(lost, name, 0)])
+        self.fixture_operation("--delete", self.path, number, lost, name)
+        self.result(0, "-n")
+
+    def renamed_orphan_fixture(self, dos_clash):
+        number, _ = self.names_fixture([("d", "Long Name.txt", 1), ("d", "LONGNA~1.TXT", 2)])
+        lost = int(self.fixture_operation("--mkdir", self.path, 5, "lost+found"))
+        self.fixture_operation("--mkfile", self.path, lost, "Long Name.txt")
+        if dos_clash:
+            self.fixture_operation("--mkfile", self.path, lost, "LONGNA~1.TXT")
+        record = self.image.record(number)
+        for offset, typ, _ in self.image.attrs(record):
+            if typ == 0x30:
+                value = offset + fixtures.u16(record, offset + 20)
+                struct.pack_into("<Q", record, value, (1 << 48) | 1000)
+        self.image.write_record(number, record)
+        return number, lost
+
+    def assert_renamed_orphan(self, dos_clash, expected):
+        number, lost = self.renamed_orphan_fixture(dos_clash)
+        self.result(4, "-n")
+        self.result(1)
+        self.result(0, "-n")
+        name = "FSCK_#%d" % number
+        expected = sorted((lost, n if n else name, space) for n, space in expected)
+        self.assertEqual(self.record_names(number), expected)
+        self.assertEqual(sorted(self.index_names(lost, number)), expected)
+        self.fixture_operation("--delete", self.path, number, lost, name)
+        self.result(0, "-n")
+
+    def test_renamed_orphan_keeps_its_dos_name(self):
+        self.assert_renamed_orphan(False, [(None, 1), ("LONGNA~1.TXT", 2)])
+
+    def test_renamed_orphan_without_dos_name_becomes_posix(self):
+        self.assert_renamed_orphan(True, [(None, 0)])
+
+    def extend_names(self):
+        listing = fixtures.command("ntfsls", "-a", "-p", "/$Extend", self.path)
+        self.assertEqual(listing.returncode, 0, listing.stderr.decode())
+        return sorted(listing.stdout.decode().split())
+
+    def quota_defaults_flags(self, number):
+        self.image = fixtures.Image(self.path)
+        record = self.image.record(number)
+        attr = self.image.attr(record, 0x90, "$Q")
+        header = attr + fixtures.u16(record, attr + 20) + 16
+        entry = header + fixtures.u32(record, header)
+        while not fixtures.u16(record, entry + 12) & 2:
+            if fixtures.u32(record, entry + 16) == 1:
+                return fixtures.u32(record, entry + fixtures.u16(record, entry) + 4)
+            entry += fixtures.u16(record, entry + 8)
+        return None
+
+    def test_missing_extend_files_are_created(self):
+        for name in ("$ObjId", "$Quota", "$Reparse"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.fixture_operation("--unlink", self.path, 11, name)
+                self.assertNotIn(name, self.extend_names())
+                self.assertIn(name + " is missing", self.result(4, "-n"))
+                self.result(1)
+                self.result(0, "-n")
+                self.assertEqual(self.extend_names(), ["$ObjId", "$Quota", "$Reparse"])
+                self.image = fixtures.Image(self.path)
+                number = self.image.find(name)
+                self.assertEqual(fixtures.u16(self.image.record(number), 22) & 0xd, 0xd)
+                if name == "$Quota":
+                    self.assertEqual(self.quota_defaults_flags(number), 0x201)
+
+    def test_recreated_extend_indexes_are_refilled(self):
+        number = self.object_id_file("objid.bin", bytes(range(1, 17)))
+        source = self.directory / "link.bin"
+        source.write_bytes(b"link")
+        run = fixtures.command("ntfscp", self.path, source, "/link.bin")
+        self.assertEqual(run.returncode, 0, (run.stdout + run.stderr).decode())
+        link = fixtures.Image(self.path).find("link.bin")
+        self.fixture_operation("--reparse", self.path, link)
+        self.result(0, "-n")
+        self.fixture_operation("--unlink", self.path, 11, "$ObjId")
+        self.fixture_operation("--unlink", self.path, 11, "$Reparse")
+        self.result(4, "-n")
+        output = self.result(1)
+        self.assertIn("$Reparse index: 1 missing", output)
+        self.assertIn("errors:4, fixed:4", output)
+        self.result(0, "-n")
+
+    def test_extra_extend_files_are_unlinked(self):
+        self.fixture_operation("--link", self.path, 26, 11, "$REPARSE")
+        extra = int(self.fixture_operation("--mkdir", self.path, 11, "$QUOTA"))
+        self.result(4, "-n")
+        output = self.result(1)
+        self.assertIn("Inode(26): $Extend holds more than one $Reparse", output)
+        self.assertIn("Inode(%d): $Extend holds more than one $Quota" % extra, output)
+        self.result(0, "-n")
+        self.assertEqual(self.extend_names(), ["$ObjId", "$Quota", "$Reparse"])
+        self.image = fixtures.Image(self.path)
+        self.assertEqual(fixtures.u16(self.image.record(26), 18), 1)
+        self.assertEqual(fixtures.u16(self.image.record(extra), 22) & 1, 0)
+
+    def test_extend_file_flags_are_restored(self):
+        record = self.image.record(25)
+        struct.pack_into("<H", record, 22, 1)
+        self.image.write_record(25, record)
+        self.result(4, "-n")
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(fixtures.u16(fixtures.Image(self.path).record(25), 22), 0xd)
+
+    def test_extend_directory_index_is_rebuilt(self):
+        record = self.image.record(11)
+        attr = self.image.attr(record, 0x90, "$I30")
+        name = attr + fixtures.u16(record, attr + 10)
+        record[name:name + 8] = "$X30".encode("utf-16le")
+        self.image.write_record(11, record)
+        self.assertIn("$Extend has no directory index", self.result(4, "-n"))
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(self.extend_names(), ["$ObjId", "$Quota", "$Reparse"])
+
+    def test_quota_indexes_are_repaired(self):
+        admins = "01020000000000052000000020020000"
+        cases = (("--viewdel", "$Q", "01000000", "no default quota record"),
+                 ("--viewdel", "$Q", "00010000", "$O entry does not match"),
+                 ("--viewdel", "$O", admins, "$Q entry has no $O entry"),
+                 ("--addindex", "$X", None, "index $X is not a known quota index"))
+        for operation, index, key, message in cases:
+            with self.subTest(index=index, key=key):
+                self.setUp()
+                args = (index,) if key is None else (index, key)
+                self.fixture_operation(operation, self.path, 24, *args)
+                self.assertIn(message, self.result(4, "-n"))
+                self.result(1)
+                self.result(0, "-n")
+                self.assertEqual(self.quota_defaults_flags(24) & 0x200, 0x200)
+
+    def quota_entry_ids(self, number, index):
+        self.image = fixtures.Image(self.path)
+        record = self.image.record(number)
+        attr = self.image.attr(record, 0x90, index)
+        header = attr + fixtures.u16(record, attr + 20) + 16
+        entry = header + fixtures.u32(record, header)
+        ids = []
+        while not fixtures.u16(record, entry + 12) & 2:
+            key = entry + 16
+            if index == "$Q":
+                ids.append(fixtures.u32(record, key))
+            else:
+                ids.append(fixtures.u32(record, entry + fixtures.u16(record, entry)))
+            entry += fixtures.u16(record, entry + 8)
+        return ids
+
+    def test_partial_extend_file_is_kept(self):
+        self.fixture_operation("--rmindex", self.path, 24, "$O")
+        output = self.result(4, "-n")
+        self.assertIn("$Quota is missing a view index", output)
+        self.assertNotIn("more than one", output)
+        self.result(1)
+        self.result(0, "-n")
+        self.assertEqual(self.extend_names(), ["$ObjId", "$Quota", "$Reparse"])
+        self.assertEqual(self.image.find("$Quota"), 24)
+        self.assertEqual(self.quota_entry_ids(24, "$Q"), [1, 0x100])
+        self.assertEqual(self.quota_entry_ids(24, "$O"), [0x100])
+        self.assertEqual(self.quota_defaults_flags(24) & 0x200, 0x200)
+
+    def test_only_extend_file_gets_its_index_back(self):
+        self.object_id_file("objid.bin", bytes(range(1, 17)))
+        self.fixture_operation("--rmindex", self.path, 25, "$O")
+        self.result(4, "-n")
+        self.assertIn("$ObjId is missing a view index", self.result(1))
+        self.result(0, "-n")
+        self.assertEqual(fixtures.Image(self.path).find("$ObjId"), 25)
+
+    def filename_parents(self, number):
+        record = self.image.record(number)
+        parents = []
+        for offset, typ, _ in self.image.attrs(record):
+            if typ == 0x30:
+                value = offset + fixtures.u16(record, offset + 20)
+                parents.append(fixtures.u64(record, value) & ((1 << 48) - 1))
+        return parents
+
     def test_data_extent_preserves_mft_directory_flag(self):
         source = self.directory / "extent-data.bin"
         source.write_bytes(b"extent data")
@@ -1727,6 +2578,61 @@ class JournalTests(unittest.TestCase):
         self.result(0)
         self.assertEqual(fixtures.u16(self.image.record(extent), 22), 0x3)
         self.result(0, "-n")
+
+    def test_duplicate_attribute_in_extent_is_deleted(self):
+        source = self.directory / "dup-extent.bin"
+        source.write_bytes(b"dup extent data")
+        run = fixtures.command("ntfscp", self.path, source, "/dup-extent.bin")
+        self.assertEqual(run.returncode, 0, (run.stdout + run.stderr).decode())
+        self.image = fixtures.Image(self.path)
+        base = self.image.find("dup-extent.bin")
+        extent = int(self.fixture_operation("--extent", self.path, base, "0x80"))
+        record = self.image.record(extent)
+        offset = self.image.attr(record)
+        copy = bytearray(record[offset:offset + fixtures.u32(record, offset + 4)])
+        struct.pack_into("<H", record, offset + 14, fixtures.u16(record, 40))
+        struct.pack_into("<H", record, 40, fixtures.u16(record, 40) + 1)
+        end = fixtures.u32(record, 24) - 8
+        record[end:end + len(copy) + 8] = copy + b"\xff\xff\xff\xff\0\0\0\0"
+        struct.pack_into("<I", record, 24, end + len(copy) + 8)
+        self.image.write_record(extent, record)
+        self.result(4, "-n")
+        self.result(1)
+        record = self.image.record(extent)
+        self.assertEqual([typ for _, typ, _ in self.image.attrs(record)], [0x80])
+        run = fixtures.command("ntfscat", self.path, "/dup-extent.bin")
+        self.assertEqual(run.stdout, b"dup extent data")
+        self.result(0, "-n")
+
+    def test_file_name_with_nul_is_removed(self):
+        for extent in (False, True):
+            with self.subTest(extent=extent):
+                self.setUp()
+                source = self.directory / "nul-name.bin"
+                source.write_bytes(b"nul name data")
+                run = fixtures.command("ntfscp", self.path, source, "/nul-name.bin")
+                self.assertEqual(run.returncode, 0, (run.stdout + run.stderr).decode())
+                self.image = fixtures.Image(self.path)
+                number = self.image.find("nul-name.bin")
+                self.fixture_operation("--link", self.path, number, 5, "kept-name.bin")
+                if extent:
+                    self.fixture_operation("--extent", self.path, number, "0x80")
+                record = self.image.record(number)
+                for offset, typ, _ in self.image.attrs(record):
+                    value = offset + fixtures.u16(record, offset + 20)
+                    if typ == 0x30 and record[value + 66:value + 68] == b"n\0":
+                        record[value + 68:value + 70] = b"\0\0"
+                self.image.write_record(number, record)
+                self.result(4, "-n")
+                self.result(1)
+                record = self.image.record(number)
+                self.assertEqual(fixtures.u16(record, 18), 1)
+                self.assertEqual(self.image.find("kept-name.bin"), number)
+                run = fixtures.command("ntfscat", self.path, "/kept-name.bin")
+                self.assertEqual(run.stdout, b"nul name data")
+                run = fixtures.command("ntfsls", self.path)
+                self.assertNotIn(b"nul-name", run.stdout)
+                self.result(0, "-n")
 
     def test_base_mft_flags_still_derived_from_attributes(self):
         for directory in (False, True):
@@ -2077,7 +2983,7 @@ class JournalTests(unittest.TestCase):
     def test_filename_preparation_is_read_only(self):
         self.filename_fixture(stale_index=True)
         before = hashlib.sha256(self.path.read_bytes()).digest()
-        self.result(4, "-n")
+        self.result(0, "-n")
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).digest(), before)
 
     def test_missing_filename_link_is_deferred_to_the_scan(self):

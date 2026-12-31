@@ -88,6 +88,21 @@ But now this option is same as \-y in
 Yes repair mode. Assume an answer of 'yes' to all questions.
 This option should not be specified at the same time with \-a/\-p, \-n, \-C options.
 .TP
+.B \-\-reset\-log
+Reset a $LogFile journal that cannot be replayed, then continue the check.
+Changes the journal still held are lost. Without this option, a journal that
+cannot be replayed stops the check, except in interactive mode
+.RB ( \-r ),
+which asks first.
+.TP
+.B \-\-scan\-bad
+After the other checks, read every cluster of the volume. Unreadable free
+clusters are added to $BadClus:$Bad and marked in use. Unreadable clusters that
+belong to a file are reported and left as errors; their data cannot be
+recovered. With
+.BR \-n ,
+the clusters are only reported. This reads the whole volume and can take long.
+.TP
 .B \-y \-\-verbose
 
 .TP

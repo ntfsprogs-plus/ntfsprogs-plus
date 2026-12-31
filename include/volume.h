@@ -182,6 +182,7 @@ typedef enum {
 	NV_FsAskRepair,		/* 1: Volume is for fsck */
 	NV_Fsck,		/* 1: Volume is on fsck */
 	NV_FsckSuppressFixupWarn,	/* 1: Summarize fsck fixup warnings */
+	NV_MftMirrBad,
 } ntfs_volume_state_bits;
 
 #define test_nvol_flag(nv, flag)	test_bit(NV_##flag, (nv)->state)
@@ -243,6 +244,10 @@ typedef enum {
 #define NVolFsck(nv)			test_nvol_flag(nv, Fsck)
 #define NVolSetFsck(nv)			set_nvol_flag(nv, Fsck)
 #define NVolClearFsck(nv)		clear_nvol_flag(nv, Fsck)
+
+#define NVolMftMirrBad(nv)		test_nvol_flag(nv, MftMirrBad)
+#define NVolSetMftMirrBad(nv)		set_nvol_flag(nv, MftMirrBad)
+#define NVolClearMftMirrBad(nv)		clear_nvol_flag(nv, MftMirrBad)
 
 #define NVolFsckSuppressFixupWarn(nv) \
 	test_nvol_flag(nv, FsckSuppressFixupWarn)
@@ -392,6 +397,7 @@ struct _ntfs_volume {
 	u8 **fsck_err_seen;	/* pages of "already reported" bits, see ntfs_fsck_first_report() */
 	u32 fsck_err_seen_pages;	/* number of entries in fsck_err_seen */
 	ntfs_mount_flags option_flags;	/* fsck option flags */
+	BOOL fsck_vol_info_tried;
 
 #ifdef XATTR_MAPPINGS
 	struct XATTRMAPPING *xattr_mapping;

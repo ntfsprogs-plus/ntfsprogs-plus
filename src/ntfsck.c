@@ -10947,75 +10947,71 @@ static FILE_NAME_ATTR *ntfsck_fn_attr_lookup(ntfs_attr_search_ctx *ctx,
 	return NULL;
 }
 
-static int ntfsck_fn_index_lookup(ntfs_index_context *ictx, ntfs_inode *ni,
-		FILE_NAME_ATTR *fn, BOOL any_type)
-{
-	INDEX_ENTRY *ie;
-
-	if (ntfs_index_lookup(fn, sizeof(FILE_NAME_ATTR), ictx))
-		return STATUS_ERROR;
-	ie = ictx->entry;
-	if (MREF_LE(ie->indexed_file) != ni->mft_no ||
-			(!any_type &&
-			 ie->key.file_name.file_name_type != fn->file_name_type))
-		return STATUS_ERROR;
-	return STATUS_OK;
-}
-
-static int ntfsck_fn_index_rm(ntfs_inode *parent_ni, ntfs_inode *ni,
-		FILE_NAME_ATTR *fn, BOOL any_type)
+static int ntfsck_fn_reindex(ntfs_inode *parent_ni, ntfs_inode *ni,
+		FILE_NAME_ATTR *key)
 {
 	ntfs_index_context *ictx;
-	int ret;
+	FILE_NAME_ATTR **names = NULL;
+	int ret, n, i;
 
-	ictx = ntfs_index_ctx_get(parent_ni, NTFS_INDEX_I30, 4);
-	if (!ictx)
+	for (;;) {
+		ictx = ntfs_index_ctx_get(parent_ni, NTFS_INDEX_I30, 4);
+		if (!ictx)
+			return STATUS_ERROR;
+		if (ntfs_index_lookup(key, sizeof(FILE_NAME_ATTR), ictx)) {
+			ret = errno == ENOENT ? STATUS_OK : STATUS_ERROR;
+		} else if (MREF_LE(ictx->entry->indexed_file) != ni->mft_no) {
+			ret = STATUS_ERROR;
+		} else {
+			ret = ntfs_index_rm(ictx);
+			ntfs_inode_mark_dirty(parent_ni);
+			if (ret != STATUS_ERROR) {
+				ntfs_index_ctx_put(ictx);
+				continue;
+			}
+		}
+		ntfs_index_ctx_put(ictx);
+		break;
+	}
+	if (ret)
+		return ret;
+
+	n = ntfsck_fn_collect(ni, &names);
+	if (n < 0)
 		return STATUS_ERROR;
-	do {
-		ret = STATUS_ERROR;
-		if (ntfsck_fn_index_lookup(ictx, ni, fn, any_type))
-			break;
-		ret = ntfs_index_rm(ictx);
-		ntfs_inode_mark_dirty(parent_ni);
-		if (ret != STATUS_OK && ret != STATUS_ERROR)
-			ntfs_index_ctx_reinit(ictx);
-	} while (ret != STATUS_OK && ret != STATUS_ERROR);
-	ntfs_index_ctx_put(ictx);
+	for (i = 0; i < n; i++) {
+		if (!ret && MREF_LE(names[i]->parent_directory) ==
+				parent_ni->mft_no &&
+				ntfsck_fn_same_name(names[i], key) &&
+				ntfsck_add_filename_to_parent(ni->vol, parent_ni, ni,
+					names[i]))
+			ret = STATUS_ERROR;
+		free(names[i]);
+	}
+	free(names);
 	return ret;
 }
 
-static int ntfsck_fn_set_type(ntfs_inode *parent_ni, ntfs_inode *ni,
-		FILE_NAME_ATTR *fn, u8 type, BOOL any_type)
+static int ntfsck_fn_set_type(ntfs_inode *ni, FILE_NAME_ATTR *fn, u8 type)
 {
 	ntfs_attr_search_ctx *ctx;
-	ntfs_index_context *ictx;
 	FILE_NAME_ATTR *afn;
 	int ret = STATUS_ERROR;
 
 	ctx = ntfs_attr_get_search_ctx(ni, NULL);
 	if (!ctx)
 		return STATUS_ERROR;
-	ictx = ntfs_index_ctx_get(parent_ni, NTFS_INDEX_I30, 4);
-	if (!ictx)
-		goto out;
 	afn = ntfsck_fn_attr_lookup(ctx, fn);
-	if (!afn || ntfsck_fn_index_lookup(ictx, ni, fn, any_type))
-		goto out;
-	ictx->entry->key.file_name.file_name_type = type;
-	if (ntfsck_update_index_entry(ictx))
-		goto out;
-	afn->file_name_type = type;
-	ntfs_inode_mark_dirty(ctx->ntfs_ino);
-	ret = STATUS_OK;
-out:
-	if (ictx)
-		ntfs_index_ctx_put(ictx);
+	if (afn) {
+		afn->file_name_type = type;
+		ntfs_inode_mark_dirty(ctx->ntfs_ino);
+		ret = STATUS_OK;
+	}
 	ntfs_attr_put_search_ctx(ctx);
 	return ret;
 }
 
-static int ntfsck_fn_drop(ntfs_inode *parent_ni, ntfs_inode *ni,
-		FILE_NAME_ATTR *fn, BOOL any_type)
+static int ntfsck_fn_drop(ntfs_inode *ni, FILE_NAME_ATTR *fn)
 {
 	ntfs_attr_search_ctx *ctx;
 	int ret = STATUS_ERROR;
@@ -11023,14 +11019,12 @@ static int ntfsck_fn_drop(ntfs_inode *parent_ni, ntfs_inode *ni,
 	ctx = ntfs_attr_get_search_ctx(ni, NULL);
 	if (!ctx)
 		return STATUS_ERROR;
-	if (!ntfsck_fn_attr_lookup(ctx, fn) ||
-			ntfsck_fn_index_rm(parent_ni, ni, fn, any_type) ||
-			ntfs_attr_record_rm(ctx))
-		goto out;
-	ni->mrec->link_count = cpu_to_le16(le16_to_cpu(ni->mrec->link_count) - 1);
-	ntfs_inode_mark_dirty(ni);
-	ret = STATUS_OK;
-out:
+	if (ntfsck_fn_attr_lookup(ctx, fn) && !ntfs_attr_record_rm(ctx)) {
+		ni->mrec->link_count =
+			cpu_to_le16(le16_to_cpu(ni->mrec->link_count) - 1);
+		ntfs_inode_mark_dirty(ni);
+		ret = STATUS_OK;
+	}
 	ntfs_attr_put_search_ctx(ctx);
 	return ret;
 }
@@ -11054,22 +11048,23 @@ static int ntfsck_fn_namespace_fix(ntfs_inode *ni, int action,
 	switch (action) {
 	case FN_NS_DROP_EXTRA:
 	case FN_NS_DROP_OTHER_PARENT:
-		ret = ntfsck_fn_drop(parent_ni, ni, fn, FALSE);
+		ret = ntfsck_fn_drop(ni, fn);
 		break;
 	case FN_NS_MERGE_IDENTICAL:
-		if (!ntfsck_fn_drop(parent_ni, ni, fn, TRUE))
-			ret = ntfsck_fn_set_type(parent_ni, ni, partner,
-					FILE_NAME_WIN32_AND_DOS, TRUE);
+		ret = ntfsck_fn_drop(ni, fn);
+		if (!ret)
+			ret = ntfsck_fn_set_type(ni, partner,
+					FILE_NAME_WIN32_AND_DOS);
 		break;
 	case FN_NS_DOS_TO_BOTH:
-		ret = ntfsck_fn_set_type(parent_ni, ni, fn,
-				FILE_NAME_WIN32_AND_DOS, FALSE);
+		ret = ntfsck_fn_set_type(ni, fn, FILE_NAME_WIN32_AND_DOS);
 		break;
 	case FN_NS_WIN32_TO_POSIX:
-		ret = ntfsck_fn_set_type(parent_ni, ni, fn, FILE_NAME_POSIX,
-				FALSE);
+		ret = ntfsck_fn_set_type(ni, fn, FILE_NAME_POSIX);
 		break;
 	}
+	if (!ret)
+		ret = ntfsck_fn_reindex(parent_ni, ni, fn);
 out:
 	ntfsck_close_inode(parent_ni);
 	return ret;

@@ -181,6 +181,7 @@ static int fixture_namespace(int argc, char **argv)
 	ntfschar *name = NULL, *rename = NULL;
 	FILE_NAME_ATTR *fn = NULL;
 	int length, ret = -1;
+	BOOL indexed;
 
 	if (!vol)
 		return 2;
@@ -210,22 +211,29 @@ static int fixture_namespace(int argc, char **argv)
 		fn = NULL;
 	}
 	ictx = ntfs_index_ctx_get(dir, NTFS_INDEX_I30, 4);
-	if (!fn || !ictx || ntfs_index_lookup(fn, sizeof(*fn), ictx) ||
-			MREF_LE(ictx->entry->indexed_file) != ni->mft_no)
+	if (!fn || !ictx)
 		goto out;
-	if (!strcmp(argv[1], "--unname")) {
-		ret = ntfs_index_rm(ictx) || ntfs_attr_record_rm(ctx);
+	indexed = !ntfs_index_lookup(fn, sizeof(*fn), ictx) &&
+		MREF_LE(ictx->entry->indexed_file) == ni->mft_no;
+	if (strcmp(argv[1], "--setns")) {
+		if (!indexed || ntfs_index_rm(ictx) ||
+				(!strcmp(argv[1], "--unname") &&
+				 ntfs_attr_record_rm(ctx)))
+			goto out;
 		ntfs_inode_mark_dirty(dir);
+		ret = 0;
 		goto out;
 	}
 	fn->file_name_type = strtoul(argv[6], NULL, 0);
-	ictx->entry->key.file_name.file_name_type = fn->file_name_type;
-	if (rename) {
+	if (rename)
 		memcpy(fn->file_name, rename, length * sizeof(ntfschar));
-		memcpy(ictx->entry->key.file_name.file_name, rename,
-				length * sizeof(ntfschar));
+	if (indexed) {
+		ictx->entry->key.file_name.file_name_type = fn->file_name_type;
+		if (rename)
+			memcpy(ictx->entry->key.file_name.file_name, rename,
+					length * sizeof(ntfschar));
+		ntfs_index_entry_mark_dirty(ictx);
 	}
-	ntfs_index_entry_mark_dirty(ictx);
 	ntfs_inode_mark_dirty(ctx->ntfs_ino);
 	ret = 0;
 out:
@@ -550,7 +558,8 @@ int main(int argc, char **argv)
 	if ((argc == 7 || argc == 8) && !strcmp(argv[1], "--setns"))
 		return fixture_namespace(argc, argv);
 	if (argc == 6 && (!strcmp(argv[1], "--delete") ||
-				!strcmp(argv[1], "--unname")))
+				!strcmp(argv[1], "--unname") ||
+				!strcmp(argv[1], "--unindex")))
 		return fixture_namespace(argc, argv);
 	if (argc == 6 && !strcmp(argv[1], "--files"))
 		return fixture_files(argv);

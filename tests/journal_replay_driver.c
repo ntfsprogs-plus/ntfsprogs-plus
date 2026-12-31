@@ -131,6 +131,40 @@ out:
 	return ret ? 1 : 0;
 }
 
+static int fixture_files(char **argv)
+{
+	ntfs_volume *vol = ntfs_mount(argv[2], 0);
+	ntfs_inode *dir = NULL, *ni;
+	ntfschar *name = NULL;
+	char buf[256];
+	int i, length, count = atoi(argv[5]), ret = -1;
+
+	if (!vol)
+		return 2;
+	dir = ntfs_inode_open(vol, strtoull(argv[3], NULL, 10));
+	if (!dir)
+		goto out;
+	for (i = 0; i < count; i++) {
+		snprintf(buf, sizeof(buf), "%s%03d", argv[4], i);
+		length = ntfs_mbstoucs(buf, &name);
+		if (length < 0)
+			goto out;
+		ni = ntfs_create(dir, const_cpu_to_le32(0), name, length, S_IFREG);
+		free(name);
+		name = NULL;
+		if (!ni || ntfs_inode_close(ni))
+			goto out;
+	}
+	ret = 0;
+out:
+	if (ntfs_inode_close(dir))
+		ret = -1;
+	errno = 0;
+	if (ntfs_umount(vol, FALSE))
+		ret = -1;
+	return ret ? 1 : 0;
+}
+
 static int fixture_extent(char **argv)
 {
 	ntfs_volume *vol = ntfs_mount(argv[2], 0);
@@ -268,6 +302,8 @@ int main(int argc, char **argv)
 	if ((argc == 5 && !strcmp(argv[1], "--mkdir")) ||
 			(argc == 6 && !strcmp(argv[1], "--link")))
 		return fixture_name(argc, argv);
+	if (argc == 6 && !strcmp(argv[1], "--files"))
+		return fixture_files(argv);
 	if (argc == 5 && !strcmp(argv[1], "--extent"))
 		return fixture_extent(argv);
 	if (argc == 5 && !strcmp(argv[1], "--objid"))

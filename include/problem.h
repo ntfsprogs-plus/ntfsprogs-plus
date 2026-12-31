@@ -137,6 +137,7 @@ typedef enum {
 	PR_UPCASE_CONTENT_CORRUPTED,
 	PR_ATTRDEF_UNREADABLE,
 	PR_ATTRDEF_LENGTH_INVALID,
+	PR_IDX_ENTRY_DUPLICATE,
 } problem_code_t;
 
 typedef struct problem_context {

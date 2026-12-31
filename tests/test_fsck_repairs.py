@@ -1368,6 +1368,30 @@ class RepairTests(unittest.TestCase):
         self.assertTrue(u32(record, si + u16(record, si + 20) + 32) & 0x200)
         self.check_only(0)
 
+    def test_index_root_not_named_i30_is_removed(self):
+        fixture, number = self.add_file("stray.bin", b"data")
+        record = fixture.record(number)
+        used = u32(record, 24)
+        end = used - 8
+        instance = u16(record, 40)
+        attr = bytearray(80)
+        struct.pack_into("<IIBBHHH", attr, 0, 0x90, 80, 0, 1, 24, 0, instance)
+        struct.pack_into("<IHBB", attr, 16, 48, 32, 0, 0)
+        attr[24:26] = "$".encode("utf-16le")
+        struct.pack_into("<IIIB", attr, 32, 0x30, 1, 4096, 1)
+        struct.pack_into("<IIIB", attr, 48, 16, 32, 32, 0)
+        struct.pack_into("<QHHI", attr, 64, 0, 16, 0, 2)
+        record[end:end + 80] = attr
+        struct.pack_into("<I", record, end + 80, 0xffffffff)
+        struct.pack_into("<I", record, 24, used + 80)
+        struct.pack_into("<H", record, 40, instance + 1)
+        fixture.write_record(number, record)
+        self.assertIn("index root not named $I30", self.check_only(4))
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        record = Image(self.image).record(number)
+        self.assertNotIn(0x90, [typ for _, typ, _ in Image(self.image).attrs(record)])
+        self.check_only(0)
+
     def test_documented_windows_si_flags_are_kept(self):
         # Windows sets documented attribute bits outside FILE_ATTR_VALID_FLAGS:
         # 0x120020 (ARCHIVE | NO_SCRUB_DATA | UNPINNED) was found on a real

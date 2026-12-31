@@ -8610,6 +8610,40 @@ static void ntfsck_check_link_count(ntfs_inode *ni)
 	}
 }
 
+static void ntfsck_drop_stray_index_roots(ntfs_inode *ni)
+{
+	ntfs_attr_search_ctx *ctx;
+	problem_context_t pctx = {0, };
+	ATTR_RECORD *a;
+	ntfschar *name;
+
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		return;
+	while (!ntfs_attr_lookup(AT_INDEX_ROOT, NULL, 0, CASE_SENSITIVE, 0,
+				NULL, 0, ctx)) {
+		a = ctx->attr;
+		name = (ntfschar *)((u8 *)a + le16_to_cpu(a->name_offset));
+		if ((a->name_length == 4 && !memcmp(name, NTFS_INDEX_I30,
+						4 * sizeof(ntfschar))) ||
+				ntfs_attr_exist(ni, AT_INDEX_ALLOCATION, name,
+					a->name_length) ||
+				ntfs_attr_exist(ni, AT_BITMAP, name,
+					a->name_length))
+			continue;
+		ntfs_init_problem_ctx(&pctx, ni, NULL, ctx, NULL, ni->mrec, a,
+				NULL);
+		fsck_err_found();
+		if (!ntfs_fix_problem(ni->vol, PR_INDEX_ROOT_STRAY, &pctx))
+			continue;
+		if (ntfs_attr_record_rm(ctx))
+			break;
+		fsck_err_fixed();
+		ntfs_attr_reinit_search_ctx(ctx);
+	}
+	ntfs_attr_put_search_ctx(ctx);
+}
+
 static int ntfsck_check_inode(ntfs_inode *ni, INDEX_ENTRY *ie,
 		ntfs_index_context *ictx)
 {
@@ -8634,6 +8668,9 @@ static int ntfsck_check_inode(ntfs_inode *ni, INDEX_ENTRY *ie,
 
 	if (ntfsck_check_inode_fields(ictx->ni, ni, ie, ictx))
 		goto remove_index_out;
+
+	if (!(ie_fn->file_attributes & FILE_ATTR_VIEW_INDEX_PRESENT))
+		ntfsck_drop_stray_index_roots(ni);
 
 	/* Check file type */
 	flags = ntfsck_check_file_type(ni, ictx, ie_fn);

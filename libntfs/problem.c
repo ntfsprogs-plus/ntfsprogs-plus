@@ -486,6 +486,9 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_EA_INFO_MISMATCH,
 		"Inode(@In): $EA_INFORMATION does not match $EA. Recompute it",
 	},
+	{ PR_SI_SPARSE_FLAG_UNUSED,
+		"Inode(@In): $STANDARD_INFORMATION is flagged sparse but no stream is sparse. Clear the flag",
+	},
 	{ 0, },
 };
 

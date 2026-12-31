@@ -699,3 +699,20 @@ int ntfs_empty_logfile(ntfs_attr *na)
 
 	return 0;
 }
+
+s64 ntfs_logfile_default_size(s64 volume_size)
+{
+	s64 size;
+
+	if (volume_size < 2048LL * 1024)
+		return 256LL * 1024;
+	if (volume_size < 4000000LL)
+		return 512LL * 1024;
+	if (volume_size <= 200LL * 1024 * 1024)
+		return 2048LL * 1024;
+	if (volume_size < 400LL << 20)
+		size = volume_size / 100;
+	else
+		size = min(volume_size / 800 + (7LL << 19), 64LL << 20);
+	return (size + 16383) & ~16383LL;
+}

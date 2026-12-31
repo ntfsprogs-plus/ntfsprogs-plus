@@ -8982,6 +8982,16 @@ static void ntfsck_count_index_link(u64 mft_no)
 		fn_index_seen[mft_no]++;
 }
 
+static BOOL ntfsck_fn_has_ctrl(const FILE_NAME_ATTR *fn)
+{
+	int i;
+
+	for (i = 0; i < fn->file_name_length; i++)
+		if (le16_to_cpu(fn->file_name[i]) < 0x20)
+			return TRUE;
+	return FALSE;
+}
+
 static BOOL ntfsck_index_links_verified(ntfs_inode *ni)
 {
 	ntfs_attr_search_ctx *ctx;
@@ -8994,8 +9004,13 @@ static BOOL ntfsck_index_links_verified(ntfs_inode *ni)
 	if (!ctx)
 		return FALSE;
 	while (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0, CASE_SENSITIVE,
-				0, NULL, 0, ctx))
-		names++;
+				0, NULL, 0, ctx)) {
+		if (ntfsck_fn_has_ctrl((FILE_NAME_ATTR *)((u8 *)ctx->attr +
+					le16_to_cpu(ctx->attr->value_offset))))
+			names = -1;
+		else if (names >= 0)
+			names++;
+	}
 	ntfs_attr_put_search_ctx(ctx);
 	return names == fn_index_seen[ni->mft_no] &&
 		names == le16_to_cpu(ni->mrec->link_count);
@@ -11020,6 +11035,7 @@ out:
  */
 static void ntfsck_fn_drop_identical_names(ntfs_inode *ni);
 static int ntfsck_fn_drop(ntfs_inode *ni, FILE_NAME_ATTR *fn);
+static int ntfsck_fn_fix_ctrl(ntfs_inode *ni, FILE_NAME_ATTR *fn, BOOL others);
 
 static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 {
@@ -11033,10 +11049,10 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 	for (mft_no = FILE_first_user; mft_no < nr_mft_records; mft_no++) {
 		ntfs_inode *ni;
 		ntfs_attr_search_ctx *ctx;
-		FILE_NAME_ATTR *bad[8];
+		FILE_NAME_ATTR *bad[8], *ctrl[8];
 		u16 verified_links = 0;
 		u16 names = 0;
-		int walk_ret, nbad = 0, i;
+		int walk_ret, nbad = 0, nctrl = 0, i;
 		BOOL complete = TRUE;
 
 		if (check_mftrec_in_use(vol, mft_no, 0) <= 0)
@@ -11121,6 +11137,10 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 				if (parent_ni &&
 						ntfs_fsck_mftbmp_get(vol, parent_ni->mft_no))
 					ntfsck_set_mft_record_bitmap(ni, FALSE);
+				if (nctrl < 8 && ntfsck_fn_has_ctrl(fn_copy)) {
+					ctrl[nctrl++] = fn_copy;
+					fn_copy = NULL;
+				}
 			} else if (nbad < 8 && !parent_ok && (parent_ni ?
 					!(parent_ni->mrec->flags &
 						MFT_RECORD_IS_DIRECTORY) ||
@@ -11161,6 +11181,16 @@ static void ntfsck_verify_file_name_index_links(ntfs_volume *vol)
 				}
 			}
 			free(bad[i]);
+		}
+
+		for (i = 0; i < nctrl; i++) {
+			if (ntfsck_fn_fix_ctrl(ni, ctrl[i], verified_links > 1))
+				complete = FALSE;
+			else if (verified_links > 1) {
+				verified_links--;
+				names--;
+			}
+			free(ctrl[i]);
 		}
 
 		if (complete && names &&
@@ -11410,6 +11440,69 @@ static int ntfsck_fn_drop(ntfs_inode *ni, FILE_NAME_ATTR *fn)
 	if (ntfsck_fn_attr_lookup(ctx, fn))
 		ret = ntfsck_remove_filename(ni, ctx);
 	ntfs_attr_put_search_ctx(ctx);
+	return ret;
+}
+
+static int ntfsck_fn_fix_ctrl(ntfs_inode *ni, FILE_NAME_ATTR *fn, BOOL others)
+{
+	ntfs_volume *vol = ni->vol;
+	problem_context_t pctx = {0, };
+	ntfs_attr_search_ctx *ctx;
+	ntfs_index_context *ictx;
+	ntfs_inode *parent_ni;
+	FILE_NAME_ATTR *new_fn = NULL, *afn = NULL;
+	u32 len = sizeof(FILE_NAME_ATTR) +
+		fn->file_name_length * sizeof(ntfschar);
+	int i, ret = STATUS_ERROR;
+
+	parent_ni = ntfsck_open_inode(vol, MREF_LE(fn->parent_directory));
+	if (!parent_ni)
+		return STATUS_ERROR;
+	pctx.ni = ni;
+	pctx.fn = fn;
+	fsck_err_found();
+	if (others) {
+		if (ntfs_fix_problem(vol, PR_FN_NAME_CTRL_REMOVE, &pctx) &&
+				!ntfsck_fn_drop(ni, fn) &&
+				!ntfsck_fn_reindex(parent_ni, ni, fn))
+			ret = STATUS_OK;
+		goto out;
+	}
+
+	new_fn = ntfs_malloc(len);
+	if (!new_fn)
+		goto out;
+	memcpy(new_fn, fn, len);
+	for (i = 0; i < fn->file_name_length; i++)
+		if (le16_to_cpu(fn->file_name[i]) < 0x20)
+			new_fn->file_name[i] = const_cpu_to_le16('_');
+	ictx = ntfs_index_ctx_get(parent_ni, NTFS_INDEX_I30, 4);
+	if (!ictx)
+		goto out;
+	i = ntfs_index_lookup(new_fn, sizeof(FILE_NAME_ATTR), ictx) &&
+		errno == ENOENT;
+	ntfs_index_ctx_put(ictx);
+	if (!i || !ntfs_fix_problem(vol, PR_FN_NAME_CTRL_RENAME, &pctx))
+		goto out;
+
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		goto out;
+	afn = ntfsck_fn_attr_lookup(ctx, fn);
+	if (afn) {
+		memcpy(afn->file_name, new_fn->file_name,
+				fn->file_name_length * sizeof(ntfschar));
+		ntfs_inode_mark_dirty(ctx->ntfs_ino);
+	}
+	ntfs_attr_put_search_ctx(ctx);
+	if (afn && !ntfsck_fn_reindex(parent_ni, ni, fn) &&
+			!ntfsck_add_filename_to_parent(vol, parent_ni, ni, new_fn))
+		ret = STATUS_OK;
+out:
+	if (!ret)
+		fsck_err_fixed();
+	free(new_fn);
+	ntfsck_close_inode(parent_ni);
 	return ret;
 }
 

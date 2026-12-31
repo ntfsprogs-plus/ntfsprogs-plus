@@ -520,6 +520,12 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_FN_PARENT_MISSING,
 		"Inode(@In): a $FILE_NAME points to a directory that does not exist. Remove it",
 	},
+	{ PR_FN_NAME_CTRL_REMOVE,
+		"Inode(@In): a file name contains control characters and the file has another name. Remove it",
+	},
+	{ PR_FN_NAME_CTRL_RENAME,
+		"Inode(@In): its file name contains control characters. Replace them with '_'",
+	},
 	{ 0, },
 };
 

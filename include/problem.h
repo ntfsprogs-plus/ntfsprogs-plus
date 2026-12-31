@@ -175,6 +175,8 @@ typedef enum {
 	PR_MFT_BITMAP_PADDING,
 	PR_LOGFILE_TOO_SMALL,
 	PR_FN_PARENT_MISSING,
+	PR_FN_NAME_CTRL_REMOVE,
+	PR_FN_NAME_CTRL_RENAME,
 } problem_code_t;
 
 typedef struct problem_context {

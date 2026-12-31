@@ -432,6 +432,12 @@ static struct ntfs_problem problem_table[] = {
 	{ PR_SECURE_SII_REBUILD,
 		"Inode(@In): $Secure $SII index is missing or does not match $SDS. Rebuild it from $SDS",
 	},
+	{ PR_SECURE_SDS_HEADER_RESTORE,
+		"Inode(@In): $Secure $SDS entry header does not match $SII. Restore it",
+	},
+	{ PR_SECURE_SDS_OFFSET_DROP,
+		"Inode(@In): $Secure $SDS entry stores a wrong offset and has no valid copy. Remove its $SII and $SDH entries",
+	},
 	{ 0, },
 };
 

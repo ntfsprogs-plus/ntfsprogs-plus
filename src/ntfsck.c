@@ -10897,28 +10897,100 @@ static BOOL ntfsck_sds_read_pair(ntfs_attr *na, s64 base, u8 *pbuf, s64 *plen,
 	return TRUE;
 }
 
-static BOOL ntfsck_sii_ref_valid(ntfs_attr *na,
-		const SECURITY_DESCRIPTOR_HEADER *h)
+enum {
+	NTFSCK_SII_REF_OK,
+	NTFSCK_SII_REF_BAD,
+	NTFSCK_SII_REF_DROP,
+};
+
+static int ntfsck_check_sii_ref(ntfs_attr *na,
+		const SECURITY_DESCRIPTOR_HEADER *h, problem_context_t *pctx)
 {
+	ntfs_volume *vol = na->ni->vol;
 	u64 off = le64_to_cpu(h->offset);
 	u32 len = le32_to_cpu(h->length);
-	SECURITY_DESCRIPTOR_HEADER cur;
+	u8 *pb = NULL, *bb = NULL, *fix = NULL;
+	SDS_ENTRY *pe;
+	u64 stored;
+	BOOL self_offset;
+	int ret = NTFSCK_SII_REF_BAD;
 
 	if (len < NTFSCK_SDS_HDR || (off & (NTFSCK_SDS_ALIGN - 1)) ||
 			(off & NTFSCK_SDS_BLOCK) ||
 			(off & (NTFSCK_SDS_BLOCK - 1)) + len > NTFSCK_SDS_BLOCK ||
 			off + len > (u64)na->data_size)
-		return FALSE;
-	if (ntfs_attr_pread(na, off, sizeof(cur), &cur) != sizeof(cur))
-		return FALSE;
-	return !memcmp(&cur, h, sizeof(cur));
+		return NTFSCK_SII_REF_BAD;
+	pb = ntfs_malloc(len);
+	bb = ntfs_malloc(len);
+	if (!pb || !bb || ntfs_attr_pread(na, off, len, pb) != (s64)len)
+		goto out;
+	if (!memcmp(pb, h, sizeof(*h))) {
+		ret = NTFSCK_SII_REF_OK;
+		goto out;
+	}
+
+	pe = (SDS_ENTRY *)pb;
+	stored = le64_to_cpu(pe->offset);
+	self_offset = pe->hash == h->hash &&
+		pe->security_id == h->security_id && pe->length == h->length;
+	if (off + NTFSCK_SDS_BLOCK + len <= (u64)na->data_size &&
+			ntfs_attr_pread(na, off + NTFSCK_SDS_BLOCK, len, bb) ==
+			(s64)len && !memcmp(bb, h, sizeof(*h)) &&
+			ntfsck_sds_entry_valid(bb, len, 0, off))
+		fix = bb;
+	else if (self_offset) {
+		pe->offset = h->offset;
+		if (ntfsck_sds_entry_valid(pb, len, 0, off))
+			fix = pb;
+	}
+	if (!fix && !self_offset)
+		goto out;
+
+	fsck_err_found();
+	if (self_offset)
+		ntfs_log_error("$Secure $SDS: entry with security_id 0x%x at "
+				"offset 0x%"PRIx64" stores offset 0x%"PRIx64"\n",
+				le32_to_cpu(h->security_id), off, stored);
+	else
+		ntfs_log_error("$Secure $SDS: entry header at offset "
+				"0x%"PRIx64" does not match $SII (security_id "
+				"0x%x)\n", off, le32_to_cpu(h->security_id));
+	ret = NTFSCK_SII_REF_OK;
+	if (fix) {
+		if (ntfs_fix_problem(vol, PR_SECURE_SDS_HEADER_RESTORE, pctx) &&
+				ntfs_attr_pwrite(na, off, len, fix) == (s64)len)
+			fsck_err_fixed();
+	} else if (ntfs_fix_problem(vol, PR_SECURE_SDS_OFFSET_DROP, pctx))
+		ret = NTFSCK_SII_REF_DROP;
+out:
+	free(pb);
+	free(bb);
+	return ret;
 }
 
-static int ntfsck_audit_secure_sii(ntfs_attr *na, ntfs_index_context *sii)
+static BOOL ntfsck_secure_index_drop(ntfs_inode *ni, ntfschar *name,
+		const void *key, int key_len)
 {
+	ntfs_index_context *ictx;
+	BOOL ok;
+
+	if (!ntfs_attr_exist(ni, AT_INDEX_ROOT, name, 4))
+		return FALSE;
+	ictx = ntfs_index_ctx_get(ni, name, 4);
+	if (!ictx)
+		return FALSE;
+	ok = !ntfs_index_lookup(key, key_len, ictx) && !ntfs_index_rm(ictx);
+	ntfs_index_ctx_put(ictx);
+	return ok;
+}
+
+static int ntfsck_audit_secure_sii(ntfs_attr *na, ntfs_index_context *sii,
+		problem_context_t *pctx)
+{
+	SDH_INDEX_KEY *drop = NULL, *tmp;
+	int bad = 0, nr_drop = 0, alloc_drop = 0, i;
 	SII_INDEX_KEY key;
 	INDEX_ENTRY *ie;
-	int bad = 0;
 
 	ntfs_index_ctx_reinit(sii);
 	key.security_id = const_cpu_to_le32(0);
@@ -10934,18 +11006,44 @@ static int ntfsck_audit_secure_sii(ntfs_attr *na, ntfs_index_context *sii)
 		u16 doff = le16_to_cpu(ie->data_offset);
 		const SECURITY_DESCRIPTOR_HEADER *h =
 			(const SECURITY_DESCRIPTOR_HEADER *)((u8 *)ie + doff);
+		int ref = NTFSCK_SII_REF_BAD;
 
-		if (le16_to_cpu(ie->key_length) != sizeof(SII_INDEX_KEY) ||
-				doff + sizeof(*h) > le16_to_cpu(ie->length) ||
-				h->security_id != ie->key.sii.security_id ||
-				!ntfsck_sii_ref_valid(na, h)) {
+		if (le16_to_cpu(ie->key_length) == sizeof(SII_INDEX_KEY) &&
+				doff + sizeof(*h) <= le16_to_cpu(ie->length) &&
+				h->security_id == ie->key.sii.security_id)
+			ref = ntfsck_check_sii_ref(na, h, pctx);
+		if (ref == NTFSCK_SII_REF_BAD) {
 			ntfs_log_error("$Secure $SII: entry for security_id "
 					"0x%x does not match $SDS\n",
 					le32_to_cpu(ie->key.sii.security_id));
 			bad++;
+		} else if (ref == NTFSCK_SII_REF_DROP) {
+			if (nr_drop == alloc_drop) {
+				tmp = ntfs_realloc(drop, (alloc_drop + 16) *
+						sizeof(*drop));
+				if (!tmp)
+					continue;
+				drop = tmp;
+				alloc_drop += 16;
+			}
+			drop[nr_drop].hash = h->hash;
+			drop[nr_drop++].security_id = h->security_id;
 		}
 	}
 	ntfs_index_ctx_reinit(sii);
+
+	for (i = 0; i < nr_drop; i++) {
+		key.security_id = drop[i].security_id;
+		if (ntfsck_secure_index_drop(na->ni, NTFS_INDEX_SII, &key,
+					sizeof(key))) {
+			ntfsck_secure_index_drop(na->ni, NTFS_INDEX_SDH,
+					&drop[i], sizeof(drop[i]));
+			fsck_err_fixed();
+		}
+	}
+	if (nr_drop)
+		ntfs_inode_sync(na->ni);
+	free(drop);
 	return bad;
 }
 
@@ -11089,7 +11187,7 @@ static void ntfsck_check_secure(ntfs_inode *ni)
 	if (ntfs_attr_exist(ni, AT_INDEX_ROOT, NTFS_INDEX_SII, 4)) {
 		sii = ntfs_index_ctx_get(ni, NTFS_INDEX_SII, 4);
 		if (sii)
-			sii_bad = ntfsck_audit_secure_sii(na, sii);
+			sii_bad = ntfsck_audit_secure_sii(na, sii, &pctx);
 	} else {
 		ntfs_log_error("$Secure: $SII index is missing\n");
 		sii_bad = 1;

@@ -907,22 +907,17 @@ static int ntfs_recover_mft(ntfs_volume *vol, MFT_RECORD *src_mrec, LCN dest_mft
 	return 0;
 }
 
-/*
- * Set VOLUME_IS_DIRTY in the volume information of a $Volume record.
- * Returns 1 if it was already set, 0 if it is set now, or -1 if the record
- * has no usable volume information.
- */
-static int ntfs_mount_set_dirty(ntfs_volume *vol, MFT_RECORD *m)
+static VOLUME_INFORMATION *ntfs_mount_vol_info(ntfs_volume *vol,
+		MFT_RECORD *m)
 {
 	u32 used = le32_to_cpu(m->bytes_in_use);
 	u32 off = le16_to_cpu(m->attrs_offset);
 	u32 len, vlen;
 	u16 voff;
 	ATTR_RECORD *a;
-	VOLUME_INFORMATION *vi;
 
 	if (used > vol->mft_record_size)
-		return -1;
+		return NULL;
 	while (off + offsetof(ATTR_RECORD, flags) <= used) {
 		a = (ATTR_RECORD *)((u8 *)m + off);
 		if (a->type == AT_END)
@@ -936,16 +931,29 @@ static int ntfs_mount_set_dirty(ntfs_volume *vol, MFT_RECORD *m)
 			vlen = le32_to_cpu(a->value_length);
 			if (vlen < offsetof(VOLUME_INFORMATION, flags) + 2 ||
 					voff > len || vlen > len - voff)
-				return -1;
-			vi = (VOLUME_INFORMATION *)((u8 *)a + voff);
-			if (vi->flags & VOLUME_IS_DIRTY)
-				return 1;
-			vi->flags |= VOLUME_IS_DIRTY;
-			return 0;
+				return NULL;
+			return (VOLUME_INFORMATION *)((u8 *)a + voff);
 		}
 		off += len;
 	}
-	return -1;
+	return NULL;
+}
+
+/*
+ * Set VOLUME_IS_DIRTY in the volume information of a $Volume record.
+ * Returns 1 if it was already set, 0 if it is set now, or -1 if the record
+ * has no usable volume information.
+ */
+static int ntfs_mount_set_dirty(ntfs_volume *vol, MFT_RECORD *m)
+{
+	VOLUME_INFORMATION *vi = ntfs_mount_vol_info(vol, m);
+
+	if (!vi)
+		return -1;
+	if (vi->flags & VOLUME_IS_DIRTY)
+		return 1;
+	vi->flags |= VOLUME_IS_DIRTY;
+	return 0;
 }
 
 /* No copy of $Volume can carry the dirty flag: write nothing. */
@@ -1593,6 +1601,9 @@ static BOOL ntfs_mftmirr_semantic_valid(ntfs_volume *vol, MFT_RECORD *m,
 	if (le16_to_cpu(m->link_count) < 1)
 		return FALSE;
 
+	if (mftno == FILE_Volume && !ntfs_mount_vol_info(vol, m))
+		return FALSE;
+
 	/* On NTFS 3.1+ the record stores its own number; it must match. */
 	if ((vol->major_ver > 3 || (vol->major_ver == 3 && vol->minor_ver)) &&
 			le16_to_cpu(m->usa_ofs) >= 48) {
@@ -2070,6 +2081,46 @@ static int ntfs_attrdef_repair(ntfs_volume *vol)
 			ntfs_attrdef_default, sizeof(ntfs_attrdef_default));
 }
 
+static BOOL ntfs_volume_version_valid(u8 major, u8 minor)
+{
+	return (major == 1 && minor == 2) || (major == 3 && minor <= 1);
+}
+
+static BOOL ntfs_volume_has_extend(ntfs_volume *vol)
+{
+	MFT_RECORD *m = ntfs_malloc(vol->mft_record_size);
+	BOOL ret = FALSE;
+
+	if (m && ntfs_mft_records_read(vol, FILE_Extend, 1, m) == 0 &&
+			ntfs_is_file_record(m->magic))
+		ret = (m->flags & (MFT_RECORD_IN_USE | MFT_RECORD_IS_DIRECTORY)) ==
+			(MFT_RECORD_IN_USE | MFT_RECORD_IS_DIRECTORY);
+	free(m);
+	return ret;
+}
+
+static int ntfs_volume_info_recreate(ntfs_volume *vol)
+{
+	VOLUME_INFORMATION vi = {
+		.major_ver = 3,
+		.minor_ver = 1,
+		.flags = VOLUME_IS_DIRTY,
+	};
+	int (*before)(struct ntfs_device *) = vol->dev->d_before_write;
+	int ret;
+
+	vol->dev->d_before_write = NULL;
+	ret = ntfs_attr_add(vol->vol_ni, AT_VOLUME_INFORMATION, AT_UNNAMED, 0,
+			(u8 *)&vi, sizeof(vi));
+	if (!ret)
+		ret = ntfs_inode_sync(vol->vol_ni);
+	if (ret) {
+		vol->dev->d_before_write = before;
+		ntfs_log_perror("Failed to recreate $VOLUME_INFORMATION");
+	}
+	return ret;
+}
+
 /**
  * ntfs_device_mount - open ntfs volume
  * @dev:	device to open
@@ -2108,6 +2159,7 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 	unsigned int k;
 	u32 u;
 	BOOL need_fallback_ro;
+	BOOL vol_info_fix = FALSE;
 	problem_context_t pctx = {0, };
 
 	need_fallback_ro = FALSE;
@@ -2205,7 +2257,9 @@ ntfs_volume *ntfs_device_mount(struct ntfs_device *dev, ntfs_mount_flags flags)
 				continue;
 			}
 
-			if (NVolMftMirrBad(vol))
+			if (NVolMftMirrBad(vol) ||
+					(i == FILE_Volume && !ntfs_mount_vol_info(vol, mrec) &&
+					 !ntfs_mount_vol_info(vol, mrec2)))
 				continue;
 			fsck_err_found();
 			if (ntfs_fix_problem(vol, PR_MOUNT_MFT_MFTMIRR_MISMATCH, &pctx)) {
@@ -2383,9 +2437,17 @@ upcase_ok:
 	/* Find the $VOLUME_INFORMATION attribute. */
 	if (ntfs_attr_lookup(AT_VOLUME_INFORMATION, AT_UNNAMED, 0, 0, 0, NULL,
 				0, ctx)) {
-		ntfs_log_perror("$VOLUME_INFORMATION attribute not found in "
-				"$Volume");
-		goto error_exit;
+		if (errno != ENOENT || !NVolFsck(vol)) {
+			ntfs_log_perror("$VOLUME_INFORMATION attribute not found in "
+					"$Volume");
+			goto error_exit;
+		}
+		fsck_err_found();
+		vol_info_fix = ntfs_fix_problem(vol, PR_VOLUME_INFO_MISSING, &pctx);
+		vol->major_ver = 3;
+		vol->minor_ver = 1;
+		vol->flags = VOLUME_IS_DIRTY;
+		goto vol_info_done;
 	}
 	a = ctx->attr;
 	/* Has to be resident. */
@@ -2406,12 +2468,33 @@ upcase_ok:
 		errno = EIO;
 		goto error_exit;
 	}
+	if (NVolFsck(vol) &&
+			!ntfs_volume_version_valid(vinf->major_ver, vinf->minor_ver)) {
+		ntfs_log_error("$Volume has an invalid NTFS version %u.%u\n",
+				vinf->major_ver, vinf->minor_ver);
+		fsck_err_found();
+		if (!ntfs_volume_has_extend(vol)) {
+			ntfs_log_error("Cannot tell the NTFS version; leaving it\n");
+		} else if (ntfs_fix_problem(vol, PR_VOLUME_VERSION_INVALID,
+					&pctx)) {
+			vinf->major_ver = 3;
+			vinf->minor_ver = 1;
+			vinf->flags |= VOLUME_IS_DIRTY;
+			ntfs_inode_mark_dirty(vol->vol_ni);
+			if (ntfs_inode_sync(vol->vol_ni)) {
+				ntfs_log_perror("Failed to write the NTFS version");
+				goto error_exit;
+			}
+			fsck_err_fixed();
+		}
+	}
 	/* Setup vol from the volume information attribute value. */
 	vol->major_ver = vinf->major_ver;
 	vol->minor_ver = vinf->minor_ver;
 	/* Do not use le16_to_cpu() macro here as our VOLUME_FLAGS are
 	   defined using cpu_to_le16() macro and hence are consistent. */
 	vol->flags = vinf->flags;
+vol_info_done:
 	/*
 	 * Reinitialize the search context for the $Volume/$VOLUME_NAME lookup.
 	 */
@@ -2536,6 +2619,12 @@ upcase_ok:
 			errno = EIO;
 			goto error_exit;
 		}
+	}
+
+	if (vol_info_fix) {
+		if (ntfs_volume_info_recreate(vol))
+			goto error_exit;
+		fsck_err_fixed();
 	}
 
 	/* Open $Secure. */

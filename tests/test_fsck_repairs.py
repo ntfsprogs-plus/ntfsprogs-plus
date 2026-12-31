@@ -99,14 +99,28 @@ class Image:
                                self.record_size)
         return self.unprotect(raw)
 
-    def write_record(self, number, record):
+    def protect(self, record):
         record = bytearray(record)
         usa, count = struct.unpack_from("<HH", record, 4)
         for sector in range(1, count):
             tail = sector * self.sector_size - 2
             record[usa + 2 * sector:usa + 2 * sector + 2] = record[tail:tail + 2]
             record[tail:tail + 2] = record[usa:usa + 2]
-        self.write_stream(self.mft_runs, number * self.record_size, record)
+        return record
+
+    def write_record(self, number, record):
+        self.write_stream(self.mft_runs, number * self.record_size,
+                          self.protect(record))
+
+    def mirror_record(self, number):
+        return self.unprotect(self.read(self.mirror_offset +
+                                        number * self.record_size,
+                                        self.record_size))
+
+    def write_both_records(self, number, record):
+        self.write_record(number, record)
+        self.write(self.mirror_offset + number * self.record_size,
+                   self.protect(record))
 
     @staticmethod
     def attrs(record):
@@ -1035,6 +1049,45 @@ class RepairTests(unittest.TestCase):
         self.assertIn("RECALL_ON_DATA_ACCESS", output)
         self.check_result(command("ntfsck", "-a", self.image), 0)
         self.assertEqual(u32(Image(self.image).record(number), field), 0x00500220)
+
+    @staticmethod
+    def drop_attr(record, offset):
+        length = u32(record, offset + 4)
+        used = u32(record, 24)
+        record[offset:used - length] = record[offset + length:used]
+        record[used - length:used] = bytes(length)
+        struct.pack_into("<I", record, 24, used - length)
+
+    def volume_info(self, record):
+        offset = Image.attr(record, 0x70)
+        value = offset + u16(record, offset + 20)
+        return record[value + 8], record[value + 9]
+
+    def test_missing_volume_information_is_recreated(self):
+        fixture = Image(self.image)
+        record = fixture.record(3)
+        self.drop_attr(record, fixture.attr(record, 0x70))
+        fixture.write_both_records(3, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        repaired = Image(self.image)
+        self.assertEqual(self.volume_info(repaired.record(3)), (3, 1))
+        self.assertEqual(self.volume_info(repaired.mirror_record(3)), (3, 1))
+        self.check_only(0)
+
+    def test_invalid_volume_version_is_repaired(self):
+        fixture = Image(self.image)
+        record = fixture.record(3)
+        offset = fixture.attr(record, 0x70)
+        value = offset + u16(record, offset + 20)
+        record[value + 8:value + 10] = bytes((2, 7))
+        fixture.write_both_records(3, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        repaired = Image(self.image)
+        self.assertEqual(self.volume_info(repaired.record(3)), (3, 1))
+        self.assertEqual(self.volume_info(repaired.mirror_record(3)), (3, 1))
+        self.check_only(0)
 
     def test_undocumented_si_flag_is_repaired(self):
         # 0x200000 is not a documented attribute and lies between documented

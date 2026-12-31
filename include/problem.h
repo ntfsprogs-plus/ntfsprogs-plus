@@ -164,6 +164,7 @@ typedef enum {
 	PR_MFT_ATTR_ORDER,
 	PR_ATTR_NAME_NUL,
 	PR_MFT_RECORD_NUMBER_MISMATCH,
+	PR_EA_INFO_MISMATCH,
 } problem_code_t;
 
 typedef struct problem_context {

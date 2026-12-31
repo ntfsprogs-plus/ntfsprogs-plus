@@ -5923,6 +5923,28 @@ static int ntfsck_check_attr_list(ntfs_inode *ni)
  * otherwise valid extended attributes.
  */
 #define NTFSCK_EA_MAX_SIZE	(256 * 1024)
+static int ntfsck_write_ea_info(ntfs_inode *ni, EA_INFORMATION *eainfo,
+		BOOL exists)
+{
+	ntfs_attr *na;
+	int ret = STATUS_ERROR;
+
+	if (!exists)
+		return ntfs_attr_add(ni, AT_EA_INFORMATION, AT_UNNAMED, 0,
+				(u8 *)eainfo, sizeof(*eainfo)) ?
+			STATUS_ERROR : STATUS_OK;
+	na = ntfs_attr_open(ni, AT_EA_INFORMATION, AT_UNNAMED, 0);
+	if (!na)
+		return STATUS_ERROR;
+	if ((na->data_size == sizeof(*eainfo) ||
+			!ntfs_attr_truncate(na, sizeof(*eainfo))) &&
+			ntfs_attr_pwrite(na, 0, sizeof(*eainfo), eainfo) ==
+			sizeof(*eainfo))
+		ret = STATUS_OK;
+	ntfs_attr_close(na);
+	return ret;
+}
+
 static int ntfsck_check_ea(ntfs_inode *ni)
 {
 	ntfs_attr_search_ctx *ctx;
@@ -5935,6 +5957,7 @@ static int ntfsck_check_ea(ntfs_inode *ni)
 	u32 ea_packed = 0;
 	int ea_count = 0;
 	BOOL have_eainfo = FALSE;
+	BOOL eainfo_short = FALSE;
 	BOOL corrupt = FALSE;
 	problem_context_t pctx = {0, };
 
@@ -5946,7 +5969,7 @@ static int ntfsck_check_ea(ntfs_inode *ni)
 				0, NULL, 0, ctx)) {
 		have_eainfo = TRUE;
 		if (le32_to_cpu(ctx->attr->value_length) < sizeof(EA_INFORMATION))
-			corrupt = TRUE;
+			eainfo_short = TRUE;
 		else
 			memcpy(&eainfo, (u8 *)ctx->attr +
 					le16_to_cpu(ctx->attr->value_offset),
@@ -5960,13 +5983,10 @@ static int ntfsck_check_ea(ntfs_inode *ni)
 	if (!ea_na && !have_eainfo)
 		return STATUS_OK;
 
-	/* One present without the other, or malformed $EA_INFORMATION. */
-	if (!ea_na || !have_eainfo) {
+	if (!ea_na) {
 		corrupt = TRUE;
 		goto verdict;
 	}
-	if (corrupt)
-		goto verdict;
 
 	ea_size = ea_na->data_size;
 	if (ea_size <= 0 || ea_size > NTFSCK_EA_MAX_SIZE) {
@@ -6024,10 +6044,20 @@ static int ntfsck_check_ea(ntfs_inode *ni)
 	 * ZwQueryEaFile buffer size) uses a different layout across Windows
 	 * versions, so comparing it would risk false positives.
 	 */
-	if (!corrupt &&
-			(le16_to_cpu(eainfo.ea_length) != ea_packed ||
-			 le16_to_cpu(eainfo.need_ea_count) != ea_count))
-		corrupt = TRUE;
+	if (!corrupt && (!have_eainfo || eainfo_short ||
+			le16_to_cpu(eainfo.ea_length) != ea_packed ||
+			le16_to_cpu(eainfo.need_ea_count) != ea_count)) {
+		ntfs_init_problem_ctx(&pctx, ni, NULL, NULL, NULL, ni->mrec,
+				NULL, NULL);
+		fsck_err_found();
+		if (ntfs_fix_problem(ni->vol, PR_EA_INFO_MISMATCH, &pctx)) {
+			eainfo.ea_length = cpu_to_le16(ea_packed);
+			eainfo.need_ea_count = cpu_to_le16(ea_count);
+			eainfo.ea_query_length = cpu_to_le32(nextoffs);
+			if (!ntfsck_write_ea_info(ni, &eainfo, have_eainfo))
+				fsck_err_fixed();
+		}
+	}
 
 verdict:
 	free(buf);

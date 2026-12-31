@@ -551,6 +551,42 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"number payload")
         self.check_only(0)
 
+    def add_ea(self, fixture, number, info):
+        record = fixture.record(number)
+        entry = struct.pack("<IBBH", 16, 0, 4, 2) + b"USER\0v1" + b"\0"
+        end = u32(record, 24) - 8
+        instance = u16(record, 40)
+        attrs = b""
+        for typ, value in ((0xd0, info), (0xe0, entry)):
+            length = 24 + ((len(value) + 7) & ~7)
+            attrs += struct.pack("<IIBBHHHIHBB", typ, length, 0, 0, 24, 0,
+                                 instance, len(value), 24, 0, 0)
+            attrs += value + bytes(length - 24 - len(value))
+            instance += 1
+        record[end:end + len(attrs) + 8] = attrs + b"\xff\xff\xff\xff\0\0\0\0"
+        struct.pack_into("<I", record, 24, end + len(attrs) + 8)
+        struct.pack_into("<H", record, 40, instance)
+        fixture.write_record(number, record)
+
+    def test_ea_information_is_recomputed(self):
+        good = struct.pack("<HHI", 11, 0, 16)
+        fixture, number = self.add_file("ea.bin", b"ea payload")
+        self.add_ea(fixture, number, good)
+        self.check_only(0)
+        record = fixture.record(number)
+        offset = fixture.attr(record, 0xd0)
+        value = offset + u16(record, offset + 20)
+        record[value:value + 8] = struct.pack("<HHI", 40, 3, 16)
+        fixture.write_record(number, record)
+        self.check_only(4)
+        self.check_result(command("ntfsck", "-a", self.image), 1)
+        record = Image(self.image).record(number)
+        offset = Image.attr(record, 0xd0)
+        value = offset + u16(record, offset + 20)
+        self.assertEqual(bytes(record[value:value + 8]), good)
+        Image.attr(record, 0xe0)
+        self.check_only(0)
+
     def test_missing_directory_index_bitmap_is_recreated(self):
         fixture, _ = self.add_file("kept.bin", b"kept")
         record = fixture.record(5)

@@ -827,6 +827,7 @@ static BOOL ntfsck_verify_boot_sector(ntfs_volume *vol)
 		}
 	} else {
 		ntfs_log_error("Boot sector: invalid boot sector\n");
+		ntfs_free(ntfs_boot);
 		return 1;
 	}
 

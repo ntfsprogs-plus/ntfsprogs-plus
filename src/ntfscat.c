@@ -340,6 +340,7 @@ static int cat(ntfs_volume *vol, ntfs_inode *inode, ATTR_TYPES type,
 	s64 bytes_read, written;
 	s64 offset;
 	u32 block_size;
+	int ret = 0;
 
 	/*
 	 * A cloud-file placeholder (RECALL_ON_DATA_ACCESS) need not have its
@@ -388,6 +389,7 @@ static int cat(ntfs_volume *vol, ntfs_inode *inode, ATTR_TYPES type,
 		//ntfs_log_info("read %lld bytes\n", bytes_read);
 		if (bytes_read == -1) {
 			ntfs_log_perror("ERROR: Couldn't read file");
+			ret = 1;
 			break;
 		}
 		if (!bytes_read)
@@ -396,14 +398,24 @@ static int cat(ntfs_volume *vol, ntfs_inode *inode, ATTR_TYPES type,
 		written = fwrite(buffer, 1, bytes_read, stdout);
 		if (written != bytes_read) {
 			ntfs_log_perror("ERROR: Couldn't output all data!");
+			ret = 1;
 			break;
 		}
 		offset += bytes_read;
 	}
 
+	/*
+	 * fwrite() only fills the stdio buffer, so a failing output can go
+	 * unnoticed until it is flushed: flush here to report it.
+	 */
+	if (!ret && fflush(stdout)) {
+		ntfs_log_perror("ERROR: Couldn't output all data!");
+		ret = 1;
+	}
+
 	ntfs_attr_close(attr);
 	free(buffer);
-	return 0;
+	return ret;
 }
 
 /**

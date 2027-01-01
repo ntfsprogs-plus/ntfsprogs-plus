@@ -39,14 +39,14 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def command(name, *args):
+def command(name, *args, stdout=subprocess.PIPE):
     binary = BUILD_DIR / "src" / name
     if not binary.is_file():
         binary = BUILD_DIR / name
     env = os.environ.copy()
     env["LC_ALL"] = "C"
     return subprocess.run([str(binary), *map(str, args)], input=b"",
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          stdout=stdout, stderr=subprocess.PIPE,
                           env=env, timeout=30, check=False)
 
 
@@ -557,7 +557,7 @@ class RepairTests(unittest.TestCase):
                 self.assertEqual(result.stdout, payload[:8192])
                 self.check_only(0)
 
-    def test_run_outside_volume_rechecks_clean(self):
+    def outside_fixture(self):
         fixture, number = self.add_file("outside.bin", b"A" * 16384)
         record = fixture.record(number)
         offset = fixture.attr(record)
@@ -565,12 +565,41 @@ class RepairTests(unittest.TestCase):
         pairs = b"\x21\x04" + struct.pack("<h", fixture.nr_clusters + 8) + b"\x00"
         record[start:start + len(pairs)] = pairs
         fixture.write_record(number, record)
+
+    def test_run_outside_volume_rechecks_clean(self):
+        self.outside_fixture()
         self.check_only(4)
         self.check_result(command("ntfsck", "-a", self.image), 1)
         result = command("ntfscat", self.image, "/outside.bin")
         self.check_result(result, 0)
         self.assertEqual(result.stdout, b"")
         self.check_only(0)
+
+    def test_cat_read_failure_is_reported(self):
+        # The data run lies outside the volume, so the read fails: ntfscat
+        # must exit 1 rather than end with success and partial output.
+        self.outside_fixture()
+        result = command("ntfscat", self.image, "/outside.bin")
+        output = self.check_result(result, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn("Couldn't read file", output)
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_cat_output_failure_is_reported(self):
+        # Writing to /dev/full fails with ENOSPC.  The small payload stays
+        # in the stdio buffer until it is flushed; the large one fails in
+        # fwrite() itself.  Either way ntfscat must exit 1.
+        for size in (25, 65536):
+            with self.subTest(size=size):
+                shutil.copyfile(self.pristine, self.image)
+                self.add_file("payload.bin", bytes(range(256)) * (size // 256)
+                              + b"x" * (size % 256))
+                with open("/dev/full", "wb") as full:
+                    result = command("ntfscat", self.image, "/payload.bin",
+                                     stdout=full)
+                output = result.stderr.decode(errors="replace")
+                self.assertEqual(result.returncode, 1, output)
+                self.assertIn("Couldn't output all data", output)
 
     @staticmethod
     def mapping_pairs(runs):
